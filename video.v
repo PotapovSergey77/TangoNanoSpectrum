@@ -302,7 +302,19 @@ module video (
 	assign VID_REQ_GEN = fetch_gen;
 	// One pulse per discarded late byte, counted in spectrum_top.v and
 	// shown on the display so the board can say whether this ever fires.
-	assign VID_STALE = VID_DATA_VALID & (VID_DATA_GEN != fetch_gen);
+	// MEASUREMENT: a group reaching its display instant before both of
+	// its bytes have arrived. Simulation says this never happens; the
+	// board says the picture is wrong. If this counts up on hardware,
+	// video really is losing fetches and the fault is in how cycles are
+	// handed out. If it stays at zero while artefacts are on screen,
+	// the fetches all arrive and the fault is in the data itself - two
+	// very different places to look.
+	//
+	// hcounter[3:0]==0011 is where the pixel byte is handed to the
+	// shift register.
+	assign VID_STALE = (CLKEN == 1'b1) && (vpicture == 1'b1)
+		&& (hcounter[9:0] & 10'b0000001111) == 10'b0000000011
+		&& (read_step != 2'd2);
 
 	assign VID_A = (read_step == 2'd0) ?
 		// Picture

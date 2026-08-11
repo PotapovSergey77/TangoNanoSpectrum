@@ -1277,12 +1277,11 @@ module spectrum_top (
 			pc_arm  <= 1'b0;
 		end
 	end
-	// DIAGNOSTIC: how many video bytes came back too late and had to be
-	// discarded because they belonged to the previous group. If the
-	// moving artefacts are what this counter describes, it climbs while
-	// the CPU is busy and sits still while it is not. If it stays at
-	// 0000 through a run that shows artefacts, the cause is elsewhere
-	// and this whole line of reasoning is wrong.
+	// MEASUREMENT: groups displayed before their fetch had finished.
+	// See the comment on VID_STALE in video.v - this separates "video
+	// is losing cycles" from "video gets its cycles but the wrong
+	// bytes", which need looking at in completely different places.
+	// Simulation reports zero; the board is the question.
 	reg [15:0] vid_stale_cnt = 16'd0;
 	always @(posedge clock) begin
 		if (vid_stale == 1'b1)

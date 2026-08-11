@@ -970,7 +970,11 @@ module spectrum_top (
 	wire cpu_wants = cpu_mem_active & ~cpu_served & ~cpu_inflight;
 	wire vid_wants = ~vid_rd_n;
 
-	wire [1:0] next_own = cpu_wants ? OWN_CPU :
+	// BISECT: old fixed allocation. mem_clken is high during counters
+	// 8,9,10, so at the boundary sampled during counter 8 this grants the
+	// CPU cycle 9-12 - exactly the slot the original schedule gave it.
+	// Video keeps the new req/ack/data_valid handshake.
+	wire [1:0] next_own = mem_clken ? OWN_CPU :
 	                      vid_wants ? OWN_VID : OWN_NONE;
 
 	always @(posedge clock) begin
@@ -1052,7 +1056,7 @@ module spectrum_top (
 
 	// The CPU runs at a steady 3.5MHz and is held only while its own
 	// data is genuinely outstanding.
-	assign cpu_wait_n = ~(cpu_mem_active & ~cpu_served);
+	assign cpu_wait_n = 1'b1;   // BISECT: clocks.v does the waiting
 
 	// CPU data bus mux
 	assign cpu_di =
@@ -1409,14 +1413,14 @@ module spectrum_top (
 			sdram_di = 8'h00;
 			sdram_addr = {4'b0000, 2'b11, 2'b01, boot_zero_addr[16:13], boot_zero_addr[12:0]};
 		end else if (cur_own == OWN_CPU) begin
-			// All held at the grant, see the arbiter above.
-			sdram_oe = cpu_oe_held;
-			sdram_we = cpu_we_held;
-			sdram_di = cpu_di_held;
+			// BISECT: live, as the original fixed-slot design had them
+			sdram_oe = ~cpu_mreq_n & ~cpu_rd_n;
+			sdram_we = ram_write;
+			sdram_di = cpu_do;
 			// The held address, not the live one: the CPU may move on
 			// mid-cycle, and sdram_ep4ce.v needs one address for the
 			// whole RAS-to-CAS sequence.
-			sdram_addr = {4'b0000, cpu_addr_held};
+			sdram_addr = {4'b0000, cpu_addr};   // BISECT: live
 		end else if (cur_own == OWN_VID) begin
 			sdram_oe = 1'b1;
 			sdram_we = 1'b0;    // video never writes

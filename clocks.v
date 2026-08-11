@@ -139,7 +139,8 @@ module clocks (
 			// of full speed when measured). Enabling during 7 and 15
 			// puts the request on the boundary at 8 and 0, and the byte
 			// then comes back exactly at the next enable.
-			if (counter == 4'b0110 || counter == 4'b1110)
+			// BISECT: original phase and blanket wait on memory access
+			if ((counter == 4'b0111 && MREQ == 1'b0) || counter == 4'b1111)
 				CLKEN_CPU <= 1'b1;
 			else
 				CLKEN_CPU <= 1'b0;

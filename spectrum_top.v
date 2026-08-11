@@ -1337,7 +1337,27 @@ module spectrum_top (
 			vid_stale_cnt <= vid_stale_cnt + 16'd1;
 	end
 
-	wire [15:0] tshow = {vid_stale_cnt[11:0], 2'b00, vid_cap_phase};
+	// MEASUREMENT: what byte does video actually receive, and how often
+	// does it change? With F4 holding the address still, every pixel
+	// byte video is handed must be the same one. A value that keeps
+	// changing means video is being given data that belongs to somebody
+	// else's cycle - the CPU's - which is what a picture that ignores
+	// its own address and follows CPU activity looks like.
+	//
+	// Low two digits: the last pixel byte handed to video.
+	// High two digits: how many times it changed, which should freeze
+	// the moment F4 is pressed.
+	reg [7:0] vid_pix_seen = 8'd0;
+	reg [7:0] vid_pix_chg  = 8'd0;
+	always @(posedge clock) begin
+		if (vid_data_valid == 1'b1 && vid_data_step == 1'b0) begin
+			vid_pix_seen <= vid_do;
+			if (vid_do != vid_pix_seen)
+				vid_pix_chg <= vid_pix_chg + 8'd1;
+		end
+	end
+
+	wire [15:0] tshow = {vid_pix_chg, vid_pix_seen};
 	wire [3:0] nibble = (digit_scan == 2'd0) ? tshow[3:0]   :
 	                    (digit_scan == 2'd1) ? tshow[7:4]   :
 	                    (digit_scan == 2'd2) ? tshow[11:8]  :

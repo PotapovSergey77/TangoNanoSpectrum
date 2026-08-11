@@ -192,6 +192,11 @@ module spectrum_top (
 	wire            key_f11;
 	wire            key_f8;
 	wire            key_f12;
+	// MEASUREMENT: which clock after the cycle boundary video's byte is
+	// taken on. F1 and F2 step it on the board.
+	reg     [1:0]   vid_cap_phase = 2'd1;
+	wire            key_f1;
+	wire            key_f2;
 	wire            key_f5;
 	wire            key_f6;
 	wire            key_f7;
@@ -573,6 +578,14 @@ module spectrum_top (
 
 	// KEY[0] = board button S1 -> computer reset (also see reset_cond)
 	// KEY[1] = board button S2 -> NMI (also see nmi_trigger)
+	// F1 and F2 step the video capture phase for the measurement.
+	always @(posedge clock) begin
+		if (key_f1 == 1'b1 && vid_cap_phase != 2'd0)
+			vid_cap_phase <= vid_cap_phase - 2'd1;
+		else if (key_f2 == 1'b1 && vid_cap_phase != 2'd2)
+			vid_cap_phase <= vid_cap_phase + 2'd1;
+	end
+
 	// F5..F8 pick the machine. Switching deliberately does NOT reset,
 	// so the effect can be watched on a running program.
 	always @(posedge clock) begin
@@ -653,6 +666,8 @@ module spectrum_top (
 		.F11(key_f11),
 		.F8(key_f8),
 		.F12(key_f12),
+		.F1(key_f1),
+		.F2(key_f2),
 		.F5(key_f5),
 		.F6(key_f6),
 		.F7(key_f7),
@@ -953,6 +968,16 @@ module spectrum_top (
 	reg  [7:0]  cpu_di_held = 8'd0;
 	reg         slot_tick_d = 1'b0;
 	reg         slot_tick_d2 = 1'b0;
+	reg         slot_tick_d3 = 1'b0;
+	// MEASUREMENT: which clock after the cycle boundary video's byte is
+	// taken on. The counter proved video gets its cycles on time and
+	// still shows the wrong bytes, so the sampling instant is the thing
+	// left to question - and simulation cannot answer it. F1 and F2 step
+	// it on the board: 0 = one clock after the boundary, 1 = two (what
+	// the design does today), 2 = three.
+	wire        vid_cap_tick = (vid_cap_phase == 2'd0) ? slot_tick_d  :
+	                          (vid_cap_phase == 2'd1) ? slot_tick_d2 :
+	                                                    slot_tick_d3;
 
 	// A request the CPU has made and that has not been answered yet.
 	// esxdos_downloaded gates the DivMMC ROM because before the boot
@@ -980,6 +1005,7 @@ module spectrum_top (
 	always @(posedge clock) begin
 		slot_tick_d    <= slot_tick;
 		slot_tick_d2   <= slot_tick_d;
+		slot_tick_d3   <= slot_tick_d2;
 		vid_data_valid <= 1'b0;
 		vid_req_ack    <= 1'b0;
 
@@ -1038,12 +1064,17 @@ module spectrum_top (
 				if (cpu_addr_held == cpu_addr)
 					cpu_served <= 1'b1;
 			end
-			if (prev_own == OWN_VID) begin
-				vid_do         <= sdram_do;
-				vid_data_valid <= 1'b1;
-				vid_data_step  <= prev_vid_step;
-				vid_data_gen   <= prev_vid_gen;
-			end
+		end
+
+		// Video's byte is taken on the clock the phase selector picks,
+		// so the instant can be hunted for on the board. prev_own and
+		// the tags hold still across all three, since they only change
+		// at the boundary itself.
+		if (vid_cap_tick == 1'b1 && prev_own == OWN_VID) begin
+			vid_do         <= sdram_do;
+			vid_data_valid <= 1'b1;
+			vid_data_step  <= prev_vid_step;
+			vid_data_gen   <= prev_vid_gen;
 		end
 
 		// The request going away retires its answer with it, so nothing
@@ -1288,7 +1319,7 @@ module spectrum_top (
 			vid_stale_cnt <= vid_stale_cnt + 16'd1;
 	end
 
-	wire [15:0] tshow = vid_stale_cnt;
+	wire [15:0] tshow = {vid_stale_cnt[11:0], 2'b00, vid_cap_phase};
 	wire [3:0] nibble = (digit_scan == 2'd0) ? tshow[3:0]   :
 	                    (digit_scan == 2'd1) ? tshow[7:4]   :
 	                    (digit_scan == 2'd2) ? tshow[11:8]  :

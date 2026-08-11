@@ -195,6 +195,10 @@ module spectrum_top (
 	// MEASUREMENT: which clock after the cycle boundary video's byte is
 	// taken on. F1 and F2 step it on the board.
 	reg     [1:0]   vid_cap_phase = 2'd1;
+	// MEASUREMENT: F3 cuts video off from memory and feeds it a fixed
+	// byte instead, to say whether the fault is in memory at all.
+	reg             testpat = 1'b0;
+	wire            key_f3;
 	wire            key_f1;
 	wire            key_f2;
 	wire            key_f5;
@@ -578,6 +582,12 @@ module spectrum_top (
 
 	// KEY[0] = board button S1 -> computer reset (also see reset_cond)
 	// KEY[1] = board button S2 -> NMI (also see nmi_trigger)
+	// F3 toggles the video test pattern.
+	always @(posedge clock) begin
+		if (key_f3 == 1'b1)
+			testpat <= ~testpat;
+	end
+
 	// F1 and F2 step the video capture phase for the measurement.
 	always @(posedge clock) begin
 		if (key_f1 == 1'b1 && vid_cap_phase != 2'd0)
@@ -667,6 +677,7 @@ module spectrum_top (
 		.F8(key_f8),
 		.F12(key_f12),
 		.F1(key_f1),
+		.F3(key_f3),
 		.F2(key_f2),
 		.F5(key_f5),
 		.F6(key_f6),
@@ -703,6 +714,7 @@ module spectrum_top (
 		.nRESET(reset_n),
 		.VGA(1'b0),
 		.MACHINE(machine),
+		.TESTPAT(testpat),
 		.VID_A(vid_a),
 		// The registered byte the arbiter hands back, not the raw bus:
 		// video's cycle is no longer at a predictable moment, so there

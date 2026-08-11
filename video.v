@@ -49,6 +49,7 @@ module video (
 	VGA,
 	// Frame timing: which machine to be. See the geometry table below.
 	MACHINE,
+	TESTPAT,
 
 	// Memory interface
 	VID_A,
@@ -91,6 +92,7 @@ module video (
 
 	input           VGA;
 	input   [1:0]   MACHINE;
+	input           TESTPAT;
 
 	// Machine codes, shared with spectrum_top.v
 	localparam MACHINE_S48  = 2'd0;   // Sinclair 48K
@@ -374,10 +376,21 @@ module video (
 			// from read_step, which by now has usually moved on to the
 			// next request.
 			if (VID_DATA_VALID == 1'b1 && VID_DATA_GEN == fetch_gen) begin
+				// MEASUREMENT: with TESTPAT set, video ignores the byte
+				// from memory and uses a fixed one. Everything else -
+				// the request, the arbitration, the tags, the transfer
+				// instants, the shift register - runs exactly as
+				// before. The screen should then be a plain field of
+				// vertical stripes.
+				//
+				// Artefacts that survive this cannot come from memory
+				// at all: the fault would be in the display logic. If
+				// they vanish, memory is delivering the wrong bytes and
+				// the search stays in the SDRAM path.
 				if (VID_DATA_STEP == 1'b0)
-					pixels_next <= VID_D_IN;
+					pixels_next <= TESTPAT ? 8'hAA : VID_D_IN;
 				else
-					attr_next <= VID_D_IN;
+					attr_next   <= TESTPAT ? 8'h07 : VID_D_IN;
 			end
 		end
 	end

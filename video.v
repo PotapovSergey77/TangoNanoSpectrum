@@ -50,6 +50,7 @@ module video (
 	// Frame timing: which machine to be. See the geometry table below.
 	MACHINE,
 	TESTPAT,
+	FIXEDADDR,
 
 	// Memory interface
 	VID_A,
@@ -93,6 +94,7 @@ module video (
 	input           VGA;
 	input   [1:0]   MACHINE;
 	input           TESTPAT;
+	input           FIXEDADDR;
 
 	// Machine codes, shared with spectrum_top.v
 	localparam MACHINE_S48  = 2'd0;   // Sinclair 48K
@@ -318,7 +320,19 @@ module video (
 		&& (hcounter[9:0] & 10'b0000001111) == 10'b0000000011
 		&& (read_step != 2'd2);
 
-	assign VID_A = (read_step == 2'd0) ?
+	// MEASUREMENT: FIXEDADDR makes every group read the same two
+	// locations. The picture then has to be a uniform field, changing
+	// only when the program happens to write those two bytes.
+	//
+	// The test pattern showed the display logic is sound and memory is
+	// returning the wrong bytes; this says which half of that is at
+	// fault. A uniform field means the data comes back correctly for
+	// whatever address is asked for, so the address is what goes wrong.
+	// Artefacts on a fixed address mean the returned data is wrong even
+	// when the request never changes.
+	assign VID_A = FIXEDADDR ?
+		((read_step == 2'd0) ? 13'h0000 : 13'h1800) :
+		(read_step == 2'd0) ?
 		// Picture
 		{vaddr_r[8:7], vaddr_r[3:1], vaddr_r[6:4], haddr_r} :
 		// Attribute

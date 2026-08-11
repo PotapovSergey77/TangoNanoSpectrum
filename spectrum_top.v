@@ -198,7 +198,9 @@ module spectrum_top (
 	// MEASUREMENT: F3 cuts video off from memory and feeds it a fixed
 	// byte instead, to say whether the fault is in memory at all.
 	reg             testpat = 1'b0;
+	reg             fixedaddr = 1'b0;
 	wire            key_f3;
+	wire            key_f4;
 	wire            key_f1;
 	wire            key_f2;
 	wire            key_f5;
@@ -586,6 +588,8 @@ module spectrum_top (
 	always @(posedge clock) begin
 		if (key_f3 == 1'b1)
 			testpat <= ~testpat;
+		if (key_f4 == 1'b1)
+			fixedaddr <= ~fixedaddr;
 	end
 
 	// F1 and F2 step the video capture phase for the measurement.
@@ -678,6 +682,7 @@ module spectrum_top (
 		.F12(key_f12),
 		.F1(key_f1),
 		.F3(key_f3),
+		.F4(key_f4),
 		.F2(key_f2),
 		.F5(key_f5),
 		.F6(key_f6),
@@ -715,6 +720,7 @@ module spectrum_top (
 		.VGA(1'b0),
 		.MACHINE(machine),
 		.TESTPAT(testpat),
+		.FIXEDADDR(fixedaddr),
 		.VID_A(vid_a),
 		// The registered byte the arbiter hands back, not the raw bus:
 		// video's cycle is no longer at a predictable moment, so there

@@ -21,7 +21,7 @@ SEED=${SEED:-1}
 OUT=hdmi; DEF=
 if [ "$1" = --lcd ]; then OUT=lcd; DEF=-DLCD; shift; fi
 case "$1" in ''|--load|--flash|--roms) ;; *) echo "usage: $0 [--lcd] [--load|--flash] | --roms"; exit 1;; esac
-mkdir -p build
+mkdir -p build release
 if [ "$1" = --roms ]; then
 	python tools/romimage.py build/roms.bin
 	exec openFPGALoader -b tangnano20k -f --verify -o 0x100000 build/roms.bin

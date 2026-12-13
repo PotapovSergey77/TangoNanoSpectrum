@@ -5,7 +5,7 @@
 //
 // A 48K reduced to what timing depends on: the real clocks.v, video.v,
 // T80se and ula_port, with the contention block lifted verbatim out of
-// ep4spectrum.v by gen.py, and a zero-wait behavioural 64K memory. No
+// tn20k_spectrum.v by gen.py, and a zero-wait behavioural 64K memory. No
 // SDRAM, no PLL models, no scandoubler - a frame takes about ten seconds
 // here where tb_top takes hours.
 //
@@ -18,7 +18,7 @@
 // this bench gave the same (wrong) R/loop/sp as the photographs of the
 // real machine, figure for figure, on tests 17, 18, 21-25 and 30-33.
 // That only held once reset_n was released on a CPU enable, as
-// ep4spectrum.v releases it: the video counters start with reset_n, and
+// tn20k_spectrum.v releases it: the video counters start with reset_n, and
 // releasing it at an arbitrary clock shifts them a fraction of a T-state
 // against the CPU, which moved several results by one instruction.
 `timescale 1ns / 1ps
@@ -131,7 +131,7 @@ module tb_ttst48;
 		end
 	end
 
-	// IO reads, as ep4spectrum.v answers them on a 48K with F10 off:
+	// IO reads, as tn20k_spectrum.v answers them on a 48K with F10 off:
 	// even ports the ULA; $xxFD with A14 set the AY, which reads 0 here
 	// because the test has just selected a register number above 15;
 	// $1F the Kempston, 0; and the floating bus on port $FF.
@@ -167,7 +167,7 @@ module tb_ttst48;
 	initial begin
 		#100 pll_locked = 1'b1;
 		#2000;
-		// Released on a CPU enable, as ep4spectrum.v releases it: the
+		// Released on a CPU enable, as tn20k_spectrum.v releases it: the
 		// video counters start with reset_n, so this fixes their phase
 		// against the CPU's T-states.
 		@(posedge clock); while (cpu_clken !== 1'b1) @(posedge clock);

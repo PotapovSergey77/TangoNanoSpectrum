@@ -5,7 +5,7 @@
 # c is the tape's own flag: 1 (the default) runs the test from $5B00,
 # contended; 0 from $DDDD, uncontended.
 #
-# Writes cont_block.vh (the contention section of ep4spectrum.v, verbatim)
+# Writes cont_block.vh (the contention section of tn20k_spectrum.v, verbatim)
 # and mem.hex (the 48K ROM, ttst48's code and BASIC, and the test copied
 # to $5B00 the way the tape's own preamble copies it). Also prints the
 # result the tape expects for that test on an early-timing machine.
@@ -13,8 +13,8 @@ import os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, '..', '..'))
-SRC = os.path.join(ROOT, 'source', 'ep4spectrum.v')
-ROM = os.path.join(ROOT, 'simulation', 'modelsim', '48.hex')
+SRC = os.path.join(ROOT, 'source', 'tn20k_spectrum.v')
+ROM = os.path.join(ROOT, 'rom', '48.rom')
 TAP = os.path.join(ROOT, 'testapp', 'Spectrum48K', 'ttst48_my.tap')
 TEST = int(sys.argv[1])
 CONT = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -40,14 +40,7 @@ while i < len(d):
 bas, code = blocks
 
 mem = bytearray(65536)
-for line in open(ROM):
-    line = line.strip()
-    if not line.startswith(':'):
-        continue
-    b = bytes.fromhex(line[1:])
-    if b[3] == 0:
-        a = b[1] << 8 | b[2]
-        mem[a:a + b[0]] = b[4:4 + b[0]]
+mem[0:0x4000] = open(ROM, 'rb').read()
 mem[0xBBBB:0xBBBB + len(code)] = code
 
 # What the preamble at $C000 does with the ROM calculator: pick the test

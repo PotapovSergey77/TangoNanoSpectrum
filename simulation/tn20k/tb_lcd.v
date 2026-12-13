@@ -78,9 +78,9 @@ module tb_lcd;
 	function real want(input integer x, input integer y, input integer k, input integer ch);
 		real x0, x1, y0, y1, s, fx, fy; integer ix, iy;
 		begin
-			if (zoom == 0) want = amp(pic(y + 8, src(x - 64, 351), k), ch);
+			if (zoom == 0) want = amp(pic(y + 4, src(x - 64, 351), k), ch);
 			else begin
-				x0 = x * 0.75 - 4; y0 = y * 0.75 + 42; s = 0;
+				x0 = x * 0.75 - 4; y0 = y * 0.75 + 39; s = 0;
 				for (ix = 0; ix < 2; ix = ix + 1) for (iy = 0; iy < 2; iy = iy + 1) begin
 					x1 = $floor(x0) + ix; y1 = $floor(y0) + iy;
 					fx = (x0 + 0.75 < x1 + 1 ? x0 + 0.75 : x1 + 1) - (x0 > x1 ? x0 : x1);

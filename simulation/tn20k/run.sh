@@ -17,6 +17,6 @@ python - $out/roms.bin $out/roms.mem <<'P'
 import sys
 open(sys.argv[2], "w").writelines("%02x\n" % b for b in open(sys.argv[1], "rb").read())
 P
-iverilog -g2012 ${LCD:+-DLCD} -Isource -o $out/tb.vvp -s tb_tn20k $(ls simulation/tn20k/*.v | grep -v "tb_hdmi\|tb_sdram\|tb_roms\|tb_lcd") \
+iverilog -g2012 ${LCD:+-DLCD} -Isource -o $out/tb.vvp -s tb_tn20k $(ls simulation/tn20k/*.v | grep -v "tb_hdmi\|tb_sdram\|tb_roms\|tb_lcd\|tb_keys\|tb_btn") \
 	simulation/modelsim/sd_model.v source/*.v source/T80/*.v source/YM2149/*.v
 vvp -n $out/tb.vvp "$@"

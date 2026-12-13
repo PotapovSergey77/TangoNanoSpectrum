@@ -7,6 +7,8 @@
 #   ./build.sh --lcd [--load|--flash]   the same for the 4.3" panel on the
 #                         LCD connector instead of HDMI. Never with both
 #                         cables in: they share pins.
+#   ./build.sh [--lcd] --keys [...]     S1 is cursor down and S2 ENTER, for
+#                         want of a keyboard: see source/btn_keys.v
 #   ./build.sh --roms     no build: the ROMs into the flash, at $100000,
 #                         where no bitstream reaches. Once.
 #
@@ -18,14 +20,21 @@ cd "$(dirname "$0")"
 OSS=${OSS_CAD_SUITE:-/c/Users/dev/tools/oss-cad-suite}
 export PATH="$OSS/bin:$OSS/lib:$PATH"
 SEED=${SEED:-1}
-OUT=hdmi; DEF=
+OUT=hdmi; DEF=; KEYS=
 if [ "$1" = --lcd ]; then OUT=lcd; DEF=-DLCD; shift; fi
-case "$1" in ''|--load|--flash|--roms) ;; *) echo "usage: $0 [--lcd] [--load|--flash] | --roms"; exit 1;; esac
+if [ "$1" = --keys ]; then KEYS=-keys; DEF="$DEF -DBTN_KEYS"; shift; fi
+case "$1" in ''|--load|--flash|--roms) ;; *) echo "usage: $0 [--lcd] [--keys] [--load|--flash] | --roms"; exit 1;; esac
 mkdir -p build release
 if [ "$1" = --roms ]; then
 	python tools/romimage.py build/roms.bin
 	exec openFPGALoader -b tangnano20k -f --verify -o 0x100000 build/roms.bin
 fi
+
+# Two at once would mix their files, and an LCD build could come out with
+# HDMI's pins.
+mkdir build/busy 2>/dev/null || { echo "Another build is running. If none is, remove build/busy."; exit 1; }
+trap 'rmdir build/busy' EXIT
+trap 'exit 1' INT TERM
 
 src=$(echo source/*.v source/T80/*.v source/YM2149/*.v)
 yosys -q -l build/yosys.log -p "
@@ -65,7 +74,7 @@ P
 # back to a tree.
 hash=$(git rev-parse --short=4 HEAD 2>/dev/null || echo 0000)
 [ -z "$(git status --porcelain -- source tn20k*.cst tn20k.py build.sh 2>/dev/null)" ] || hash="$hash-dirty"
-name="release/tn20k-$OUT-$(date +%Y%m%d)-$hash.fs"
+name="release/tn20k-$OUT$KEYS-$(date +%Y%m%d)-$hash.fs"
 cp build/tn20k.fs "$name"
 echo "release: $name"
 

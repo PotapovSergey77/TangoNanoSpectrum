@@ -23,7 +23,7 @@
 //   - Sound goes out over HDMI (hdmi_audio.v) and to the board's I2S
 //     DAC and amplifier (audio_i2s.v).
 //   - The SD card is the board's own slot.
-//   - PS/2 comes in on two header pins.
+//   - The keyboard is USB, on the board's own connector, through its BL616.
 //   - No seven-segment display, and two buttons rather than four.
 
 module tn20k_spectrum #(
@@ -37,7 +37,7 @@ module tn20k_spectrum #(
 
 	// The two buttons, high while pressed
 	input           BTN_S1,     // reset
-	input           BTN_S2,     // NMI, same as F12
+	input           BTN_S2,     // NMI, same as Pause
 
 	output  [5:0]   LED,        // active low
 
@@ -71,8 +71,12 @@ module tn20k_spectrum #(
 	output  [1:0]   O_sdram_ba,
 	inout   [31:0]  IO_sdram_dq,
 
-	input           PS2_CLK,
-	input           PS2_DATA,
+	// The BL616, which hosts the USB keyboard: usb_keys.v
+	input           USB_CSN,
+	input           USB_SCK,
+	input           USB_MOSI,
+	output          USB_MISO,
+	output          USB_IRQN,
 
 	output          HP_BCK,
 	output          HP_WS,
@@ -128,8 +132,6 @@ module tn20k_spectrum #(
 	wire    [22:0]  cpu_addr;
 	wire    [18:0]  vid_addr;
 	reg     [7:0]   mem_do;
-	wire            ps2_clk;
-	wire            ps2_data;
 	// The ESXDOS ROM, like every other, comes out of the flash and is in
 	// SDRAM before the CPU runs - see flash_rom.v. esxdos_downloaded
 	// only latches true once that has actually finished - NOT
@@ -164,7 +166,7 @@ module tn20k_spectrum #(
 	wire            divmmc_entry_ok;
 	wire            key_f11;
 	wire            key_f8;
-	wire            key_f12;
+	wire            key_pause;
 	wire            key_f5;
 	wire            key_f6;
 	wire            key_f7;
@@ -338,10 +340,10 @@ module tn20k_spectrum #(
 	wire            key_f10;
 	reg             key_f10_d = 1'b0;
 	reg             divmmc_armed = 1'b1;
-	// F12 hands the machine to DivMMC in the state it has at power-up -
+	// The NMI key hands the machine to DivMMC in the state it has at power-up -
 	// see divmmc_takeover below.
 	reg             divmmc_takeover = 1'b0;
-	reg             key_f12_d = 1'b0;
+	reg             key_nmi_d = 1'b0;
 	wire            key_f1;
 	wire            key_f2;
 	reg             key_f1_d = 1'b0;
@@ -409,7 +411,7 @@ module tn20k_spectrum #(
 	// divmmc_entry_ok does properly: keeping the other entries from
 	// arming under a ROM where those addresses are different code.
 	//
-	// With it gone, F12 reaches ESXDOS from the Pentagon menu the same
+	// With it gone, the NMI key reaches ESXDOS from the Pentagon menu the same
 	// way it does from the 128 menu. There was never a reason for the
 	// two machines to differ from where the user sits.
 	//
@@ -851,6 +853,15 @@ module tn20k_spectrum #(
 			btn_s2 <= BTN_S2;
 		end
 	end
+	wire btn_reset, btn_nmi, btn_down, btn_enter;
+`ifdef BTN_KEYS
+	btn_keys btns (
+		.clk(clock), .tick(btn_div == 17'd1), .s1(btn_s1), .s2(btn_s2),
+		.down(btn_down), .enter(btn_enter), .nmi(btn_nmi), .reset(btn_reset)
+	);
+`else
+	assign {btn_reset, btn_nmi, btn_down, btn_enter} = {btn_s1, btn_s2, 2'b00};
+`endif
 
 	// Keys that step or toggle something have to act on the press, not
 	// on the level.
@@ -941,8 +952,8 @@ module tn20k_spectrum #(
 	reg  osd_keys_d = 1'b0;
 	always @(posedge clock) osd_keys_d <= osd_keys;
 	wire osd_poke = osd_keys & ~osd_keys_d;
-	// F12, or the board's button S2.
-	wire key_nmi     = key_f12 | btn_s2;
+	// Pause or Insert, or the board's button S2.
+	wire key_nmi     = key_pause | btn_nmi;
 	wire nmi_trigger = key_nmi;
 
 	// CPU
@@ -1382,7 +1393,7 @@ module tn20k_spectrum #(
 	end
 
 	// cpu_wait_n is driven by the arbiter further down.
-	// F12 (PS/2 keyboard) or board button S2 triggers a plain NMI directly -
+	// Pause on the keyboard or board button S2 triggers a plain NMI directly -
 	// the T80 core only latches this on the falling edge internally
 	// (see T80.v's NMI_s/OldNMI_n), so holding it doesn't re-trigger
 	// A one-shot, not the level.
@@ -1419,16 +1430,27 @@ module tn20k_spectrum #(
 	// PLL now, which is also closer to how a real keyboard behaves: it
 	// does not forget which keys are held just because the computer was
 	// reset.
+	wire       usb_valid, usb_up;
+	wire [6:0] usb_code;
+	usb_keys usb (
+		.CLK(clock), .CSN(USB_CSN), .SCK(USB_SCK), .MOSI(USB_MOSI),
+		.VALID(usb_valid), .UP(usb_up), .CODE(usb_code)
+	);
+	assign USB_MISO = 1'b0;     // never an answer, see usb_keys.v
+	assign USB_IRQN = 1'b1;
 	keyboard kb (
 		.CLK(clock),
 		.nRESET(pll_locked),
-		.PS2_CLK(PS2_CLK),
-		.PS2_DATA(PS2_DATA),
+		.VALID(usb_valid),
+		.UP(usb_up),
+		.CODE(usb_code),
+		.DOWN(btn_down),
+		.ENTER(btn_enter),
 		.A(cpu_a),
 		.KEYB(keyb),
 		.F11(key_f11),
 		.F8(key_f8),
-		.F12(key_f12),
+		.NMI(key_pause),
 		.F5(key_f5),
 		.F6(key_f6),
 		.F7(key_f7),
@@ -1669,7 +1691,13 @@ module tn20k_spectrum #(
 	wire [18:0] gsc_addr;
 	wire [31:0] gsl_dout, gsc_dout;
 	wire [7:0]  gs_do;
-	wire signed [14:0] gs_l, gs_r;
+	// Five eighths of what the card gives: its four channels together would
+	// drown the AY. Here, so that HDMI and the amplifier get the same mix.
+	wire signed [14:0] gs_l_full, gs_r_full;
+	wire signed [17:0] gs_l5 = gs_l_full * 4'sd5;
+	wire signed [17:0] gs_r5 = gs_r_full * 4'sd5;
+	wire signed [14:0] gs_l  = gs_l5 >>> 3;
+	wire signed [14:0] gs_r  = gs_r5 >>> 3;
 	wire        gs_enable = gs_present & (~cpu_ioreq_n) & cpu_m1_n
 	                      & (cpu_a[7:4] == 4'b1011) & (cpu_a[2:0] == 3'b011);
 	assign FLASH_WP   = 1'b1;
@@ -1718,13 +1746,15 @@ module tn20k_spectrum #(
 		.m_dout(gsc_dout),
 		.m_din(gsm_dout),
 		.m_done(gsm_done),
-		.left(gs_l),
-		.right(gs_r)
+		.left(gs_l_full),
+		.right(gs_r_full)
 	);
 
 	// AY and beeper together, to the board's I2S DAC and amplifier and,
 	// further down, into the HDMI stream.
-	wire [7:0] beeper_aout = {ula_ear_out, ula_mic_out, ula_ear_in, 5'b00000};
+	// The beeper is a square wave and carries well: 67 of 255 for the
+	// speaker bit, 34 for the tape one.
+	wire [7:0] beeper_aout = (ula_ear_out ? 8'd67 : 8'd0) + (ula_mic_out ? 8'd34 : 8'd0);
 	wire [8:0] mono_sum = psg_aout + beeper_aout;
 	assign PA_EN = 1'b1;
 	audio_i2s snd (
@@ -1790,12 +1820,12 @@ module tn20k_spectrum #(
 			divmmc_armed    <= 1'b1;
 			key_f10_d       <= 1'b0;
 			divmmc_takeover <= 1'b0;
-			key_f12_d       <= 1'b0;
+			key_nmi_d       <= 1'b0;
 		end else begin
 			key_f10_d <= key_f10;
 			if (key_f10 == 1'b1 && key_f10_d == 1'b0)
 				divmmc_armed <= ~divmmc_armed;
-			// F12 means "give me ESXDOS", and this makes it mean
+			// The NMI key means "give me ESXDOS", and this makes it mean
 			// exactly that.
 			//
 			// Everything DivMMC touches goes to the state it has at
@@ -1813,8 +1843,8 @@ module tn20k_spectrum #(
 			// Cleared by reset, which is the natural way back: F11 puts
 			// the machine on its own ROM again with TR-DOS and the
 			// Z-Controller back in place.
-			key_f12_d <= key_nmi;
-			if (key_nmi == 1'b1 && key_f12_d == 1'b0)
+			key_nmi_d <= key_nmi;
+			if (key_nmi == 1'b1 && key_nmi_d == 1'b0)
 				divmmc_takeover <= 1'b1;
 		end
 	end
@@ -1917,12 +1947,12 @@ module tn20k_spectrum #(
 
 	// delay reset so sdram can be initialized etc. especially clearing the
 	// divmmc ram after esxdos upload needs some time (9.3ms)
-	// F11 (PS/2 keyboard) or board button S1 resets the computer. Also
+	// F11 or board button S1 resets the computer. Also
 	// held until the ROMs are in SDRAM, so the CPU can never page DivMMC
 	// in before that content is valid - the very first instruction fetch
 	// after reset (address 0x0000) is one of divmmc.v's auto-page-in trap
 	// addresses.
-	wire reset_cond = (pll_locked == 1'b0) || (key_f11 == 1'b1) || (btn_s1 == 1'b1) || (from_ok == 1'b0);
+	wire reset_cond = (pll_locked == 1'b0) || (key_f11 == 1'b1) || (btn_reset == 1'b1) || (from_ok == 1'b0);
 	reg [24:0] reset_cnt = 25'd32000000;
 	always @(posedge clock) begin
 		if (reset_cond) begin

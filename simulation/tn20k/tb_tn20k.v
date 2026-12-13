@@ -13,6 +13,7 @@
 //                  takes 2K of the machines' here, see ROM_LEN; the bench
 //                  puts the rest in memory itself
 //   +RESET=<ms>    a reset then, as by S1: up on the machine's own ROM
+//   +KEY=<hex>     this USB code goes down in the last 2ms, sent by the BL616
 //   +PPM=<file>    the last whole frame, off the TMDS words or, with LCD
 //                  defined (LCD=1 run.sh), the panel's pins
 //
@@ -30,6 +31,7 @@ module tb_tn20k;
 	wire fcs, fsck, fsi, fso;
 	wire bck, ws, din, pa, sdcs, sdsck, sdmosi, sdmiso;
 
+	wire ucs, usck, umosi;
 	tn20k_spectrum #(.SIM(1)) dut (
 		.CLK_27(clk27), .BTN_S1(1'b0), .BTN_S2(1'b0), .LED(LED),
 `ifdef LCD
@@ -40,10 +42,11 @@ module tb_tn20k;
 		.O_sdram_clk(sck), .O_sdram_cke(cke), .O_sdram_cs_n(cs), .O_sdram_cas_n(cas),
 		.O_sdram_ras_n(ras), .O_sdram_wen_n(wen), .O_sdram_dqm(dqm), .O_sdram_addr(a),
 		.O_sdram_ba(ba), .IO_sdram_dq(dq),
-		.PS2_CLK(1'b1), .PS2_DATA(1'b1),
+		.USB_CSN(ucs), .USB_SCK(usck), .USB_MOSI(umosi), .USB_MISO(), .USB_IRQN(),
 		.HP_BCK(bck), .HP_WS(ws), .HP_DIN(din), .PA_EN(pa),
 		.SD_CS(sdcs), .SD_SCK(sdsck), .SD_MOSI(sdmosi), .SD_MISO(sdmiso),
 		.FLASH_CS(fcs), .FLASH_SCK(fsck), .FLASH_SI(fsi), .FLASH_SO(fso), .FLASH_WP(), .FLASH_HOLD());
+	companion_model bl616 (.csn(ucs), .sck(usck), .mosi(umosi));
 	flash_model flash (.cs(fcs), .sck(fsck), .si(fsi), .so(fso));
 
 	integer i;
@@ -161,6 +164,15 @@ module tb_tn20k;
 
 	localparam PW = 720, PH = 576;
 `endif
+
+	// A key by the whole way: the BL616's pins, the matrix, the ULA's port
+	reg [6:0] key;
+	initial #2 if ($value$plusargs("KEY=%h", key)) begin
+		#((ms - 2) * 1.0e6) bl616.status; bl616.key(key); #1000;
+		$display("key %h down: rows held %b, function keys %b, NMI %b",
+			key, dut.kb_row_any, {dut.key_f11, dut.key_f10, dut.key_f9, dut.key_f8, dut.key_f7,
+			dut.key_f6, dut.key_f5, dut.key_f4, dut.key_f3, dut.key_f2, dut.key_f1}, dut.key_nmi);
+	end
 
 	initial begin
 		#1; #(ms * 1.0e6);

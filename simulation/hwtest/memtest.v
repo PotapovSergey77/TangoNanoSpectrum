@@ -4,7 +4,7 @@
 // at 115200.  simulation/hwtest/memtest.sh builds, loads and listens.
 //
 // Each line: phase, then for A (the machine's port) and B (General
-// Sound's) what it did - W, R or - - and how many of 65536 were wrong.
+// Sound's) what it did - W, R, M for both mixed or - - and how many of 65536 were wrong.
 //
 // Copyright (c) 2026 Sergey Potapov (potapov.sergey.77@gmail.com)
 module memtest #(parameter N = 16) (
@@ -41,7 +41,9 @@ module memtest #(parameter N = 16) (
 	function [7:0] da(input [N-1:0] n, input [7:0] g); da = n[7:0] ^ {n[8 +: 4], n[N-1 -: 4]} ^ g; endfunction
 	function [31:0] db(input [N-1:0] n, input [7:0] g); db = {~n[7:0], n[7:0] ^ 8'h5a, n[N-1 -: 8], n[7:0]} ^ {4{g}}; endfunction
 
-	// 0 idle, 1 write, 2 read
+	// 0 idle, 1 write, 2 read, 3 reads with writes in between, the way the
+	// screen and a CPU loading something from the card share the port: what
+	// is read is checked, what is written goes to bank 2 or changes nothing
 	reg [3:0] ph = 0; reg [1:0] ma = 1, mb = 0;
 	always @(posedge clk28) case (ph)
 		4'd0: {ma, mb} <= {2'd1, 2'd0};  4'd1: {ma, mb} <= {2'd2, 2'd0};
@@ -49,17 +51,20 @@ module memtest #(parameter N = 16) (
 		4'd4: {ma, mb} <= {2'd2, 2'd2};  4'd5: {ma, mb} <= {2'd2, 2'd1};
 		4'd6: {ma, mb} <= {2'd2, 2'd2};  4'd7: {ma, mb} <= {2'd1, 2'd2};
 		4'd8: {ma, mb} <= {2'd2, 2'd2};  4'd9: {ma, mb} <= {2'd1, 2'd1};
+		4'd10: {ma, mb} <= {2'd3, 2'd0}; 4'd11: {ma, mb} <= {2'd3, 2'd2};
+		4'd12: {ma, mb} <= {2'd3, 2'd1};
 		default: {ma, mb} <= {2'd2, 2'd2};
 	endcase
 
 	// What the first port read wrong: every bit that ever was, and the
 	// round'th error in full, with the word the second port had on the bus.
+	reg bact = 0;
 	reg [7:0] bad = 0, e_got = 0, e_want = 0; reg [N-1:0] e_n = 0; reg [31:0] e_bp = 0, b_cyc = 0, b_c0 = 0; reg e_bw = 0, b_cycw = 0, b_cw0 = 0;
 	always @(posedge clk28) if (tick) begin b_c0 <= b_di; b_cw0 <= bact && b_we; b_cyc <= b_c0; b_cycw <= b_cw0; end
 
 	reg run = 0; reg [7:0] ga = 8'h11, gb = 8'h22;
 	reg [N:0] an = 0, bn = 0; reg [16:0] ea = 0, eb = 0; reg [15:0] lf = 16'h1;
-	reg [1:0] cnt = 0; reg pend = 0; reg [7:0] want = 0; reg bact = 0;
+	reg [1:0] cnt = 0; reg pend = 0; reg [7:0] want = 0;
 	wire a_end = (ma == 0) || (an[N] && !a_oe && !a_we && !pend);
 	wire b_end = (mb == 0) || (bn[N] && !bact);
 	reg [3:0] rest = 0; reg send = 0; wire busy;
@@ -75,7 +80,10 @@ module memtest #(parameter N = 16) (
 			a_oe <= 0; a_we <= 0;
 			if (run && ma != 0 && !an[N] && (round[0] || lf[0])) begin
 				a_ad <= {3'd0, fa(an[N-1:0])}; a_di <= da(an[N-1:0], ga);
-				a_oe <= (ma == 2); a_we <= (ma == 1); an <= an + 1'b1;
+				a_oe <= (ma == 2) || (ma == 3 && !lf[6]); a_we <= (ma == 1) || (ma == 3 && lf[6]); an <= an + 1'b1;
+				if (ma == 3 && lf[6] && lf[9]) begin
+					a_ad[22:21] <= 2'b10; a_di <= ~da(an[N-1:0], ga);
+				end
 			end
 		end
 		if (cnt == 2'd1 && pend) begin pend <= 0; if (a_do != want) begin ea <= ea + 1'b1; bad <= bad | (a_do ^ want);
@@ -93,12 +101,12 @@ module memtest #(parameter N = 16) (
 				if (&rest) begin run <= 1; an <= 0; bn <= 0; ea <= 0; eb <= 0; bad <= 0; if (ma == 1) ga <= ga + 8'h35; if (mb == 1) gb <= gb + 8'h4b; end
 			end
 		end else if (a_end && b_end) begin run <= 0; send <= 1; rest <= 0; end
-		if (send) begin if (ph == 4'd10) begin ph <= 0; round <= round + 1'b1; end else ph <= ph + 1'b1; end
+		if (send) begin if (ph == 4'd13) begin ph <= 0; round <= round + 1'b1; end else ph <= ph + 1'b1; end
 	end
 
 	// "r p A W xxxxx B R xxxxx\r\n"
 	function [7:0] hx(input [3:0] x); hx = x < 10 ? 8'h30 + x : 8'h37 + x; endfunction
-	function [7:0] md(input [1:0] m); md = m == 0 ? "-" : m == 1 ? "W" : "R"; endfunction
+	function [7:0] md(input [1:0] m); md = m == 0 ? "-" : m == 1 ? "W" : m == 2 ? "R" : "M"; endfunction
 	localparam L = 60; reg [8*L-1:0] line; reg [5:0] left = 0; reg [9:0] sh = 10'h3ff; reg [3:0] bits = 0; reg [7:0] div = 0;
 	assign busy = (left != 0) || (bits != 0); assign UART_TX = sh[0];
 	always @(posedge clk28) begin

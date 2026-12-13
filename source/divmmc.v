@@ -272,12 +272,12 @@ always @(posedge clk) begin
 			// an error and the machine could not be brought back up.
 			//
 			// $0066 is outside the gate. It is the NMI entry, and on
-			// this board an NMI comes from F12 and nothing else, so it
+			// this board an NMI comes from its own key and nothing else, so it
 			// cannot fire by accident - holding it under the ROM
 			// condition only made the way in longer. From the 128 menu
-			// bit 4 is clear, so the first F12 was not seen here at
+			// bit 4 is clear, so the first press was not seen here at
 			// all: it went to the ROM own handler, which drops into 48
-			// BASIC, and only a SECOND F12 reached ESXDOS. Ungated, it
+			// BASIC, and only a SECOND press reached ESXDOS. Ungated, it
 			// is what the NMI button on a real DivMMC is for - one
 			// press, from whatever ROM happens to be paged.
 			// $0000 stays UNDER the gate here, unlike divmmc_mcleod.v: there
@@ -318,7 +318,7 @@ always @(posedge clk) begin
 			by_3d      <= 1'b0;
 		// Back on. It was switched off with a 1'b0 to find out whether it
 		// was what took the automapper away underneath the NMI handler.
-		// That turned out to be something else - F12 was fixed with a
+		// That turned out to be something else - the NMI key was fixed with a
 		// 64-T one-shot in ep4spectrum and works - but the 1'b0 stayed,
 		// and with it the fault described below.
 		// Switched off again with the 1'b0 it spent a long time behind.

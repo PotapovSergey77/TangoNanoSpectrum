@@ -1,6 +1,6 @@
 // General Sound and its ROM loader as tn20k_spectrum.v wires them, for
 // the simulator; tb_gs.cpp is the flash, the memory and the Spectrum.
-module gs_top #(parameter PAGES = 16, CLOCK = 32) (
+module gs_top #(parameter PAGES = 64, CLOCK = 32) (
 	input         clk, go, reset_n,
 	output        f_cs, f_sck, f_si,
 	input         f_so,

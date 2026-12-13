@@ -9,7 +9,7 @@ CXXBIN=${CXXBIN:-/c/msys64/ucrt64/bin}
 mkdir -p build/gs
 python tools/romimage.py build/gs/gs.bin
 export VERILATOR_ROOT=$(cygpath -m "$OSS" 2>/dev/null || echo "$OSS")/share/verilator
-PATH="$OSS/bin:$OSS/lib:$PATH" verilator_bin --cc --Mdir build/gs --top-module gs_top -GPAGES=${PAGES:-16} -GCLOCK=${CLOCK:-32} -O3 \
+PATH="$OSS/bin:$OSS/lib:$PATH" verilator_bin --cc --Mdir build/gs --top-module gs_top -GPAGES=${PAGES:-64} -GCLOCK=${CLOCK:-32} -O3 \
 	--x-initial fast -Wno-fatal -Wno-lint simulation/gs/gs_top.v source/general_sound.v \
 	source/flash_rom.v source/T80/*.v
 VR=$VERILATOR_ROOT

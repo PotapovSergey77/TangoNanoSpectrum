@@ -40,7 +40,7 @@ module lcd_out (
 	localparam V_SYNC = 10, V_ON = 12, V_OFF = V_ON + 272;
 
 	// The frame starts this many lines after row 4 of a new one begins
-	// to be written. Zoomed, the first line shown needs rows 41 and 42,
+	// to be written. Zoomed, the first line shown needs rows 38 and 39,
 	// and by then the writing is at 46. It gains on the reading from
 	// there, and the last line is read before the next frame's writing
 	// is ten rows down: they never cross. tb_lcd.v watches that.
@@ -96,14 +96,15 @@ module lcd_out (
 		weight = (p == 2'd1) ? 2'd2 : (p == 2'd2) ? 2'd1 : 2'd3;
 	endfunction
 
-	// Rows. The centre of the paper, row 144, to the centre of the panel.
+	// Rows. The centre of the paper, row 144, four lines below the centre
+	// of the panel: its frame hides some of the top and none of the bottom.
 	wire v_act = (v >= V_ON) && (v < V_OFF);
 	reg  [16:0] row = 17'd0;
 	reg  [1:0]  yp  = 2'd0;
 	always @(posedge clk)
 		if (h_end) begin
 			if (!v_act) begin
-				row <= z ? 17'd42 * 17'd352 : 17'd8 * 17'd352;
+				row <= z ? 17'd39 * 17'd352 : 17'd4 * 17'd352;
 				yp  <= 2'd0;
 			end else begin
 				yp <= yp + 2'd1;

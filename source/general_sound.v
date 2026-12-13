@@ -1,7 +1,7 @@
 // general_sound.v
 //
-// General Sound: a sound card with a Z80 of its own, 32K of ROM, 480K
-// of RAM (up to two megabytes, see PAGES) and four 8-bit DACs, each with a 6-bit volume.
+// General Sound: a sound card with a Z80 of its own, 32K of ROM, all
+// but 32K of two megabytes of RAM (see PAGES) and four 8-bit DACs, each with a 6-bit volume.
 //
 // The Spectrum sees two ports and nothing else:
 //
@@ -27,9 +27,11 @@
 
 module general_sound #(
 	// Memory fitted, in pages of 32K with the ROM as one. The card's
-	// program tests all of it after every reset, 0.15s a page: 16 pages
-	// are the usual 512K card and take about 2s, all 64 would take nine.
-	parameter PAGES = 16,
+	// program tests all of it after every reset, 0.15s a page. All 64,
+	// two megabytes, take nine seconds. The usual 512K card is 16 and 2s,
+	// but has no room for some modules: Fountain's is 654K, and its drums
+	// come last in it.
+	parameter PAGES = 64,
 	// The processor's clock in halves of a megahertz: CLOCK enables are
 	// spread over every 57 clocks of 28.5MHz. 24 is the original 12MHz.
 	parameter CLOCK = 32

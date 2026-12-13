@@ -9,7 +9,9 @@
 //
 // Copyright (c) 2026 Sergey Potapov (potapov.sergey.77@gmail.com)
 
-module audio_i2s (
+module audio_i2s #(
+	parameter [7:0] VOLUME = 8'd102   // of 128: 80%, loud enough for the speaker
+) (
 	input            clk,        // 28.5MHz
 	input            resetn,
 	input      [8:0] mono,       // unsigned
@@ -34,15 +36,24 @@ module audio_i2s (
 	reg  [25:0] dc = 26'd0;
 	// In the same proportion as HDMI has them: this average is 18 a step
 	// of mono where that one is 64, and these are two channels in one.
-	wire signed [15:0] gs  = ({gs_l[14], gs_l} + {gs_r[14], gs_r}) >>> 3;
+	// The sum must be signed all through: a concatenation in it is not,
+	// and then >>> brings in zeros and every negative sample lands 8192 up.
+	wire signed [15:0] both = gs_l + gs_r;
+	wire signed [15:0] gs  = both >>> 3;
 	wire signed [15:0] pcm = gs + $signed({2'b00, avg}) - $signed({2'b00, dc[25:12]});
+
+	// The level is set a clock after the mix is taken, long before the
+	// first bit of it goes out.
+	reg  signed [15:0] mix = 16'd0;
+	reg                scale = 1'b0;
+	wire signed [24:0] scaled = mix * $signed({1'b0, VOLUME});
 
 	reg  [15:0] held = 16'd0, sh = 16'd0;
 
 	always @(posedge clk or negedge resetn) begin
 		if (!resetn) begin
 			div <= 5'd0; bitn <= 5'd0; acc <= 19'd0; dc <= 26'd0;
-			held <= 16'd0; sh <= 16'd0;
+			held <= 16'd0; sh <= 16'd0; mix <= 16'd0; scale <= 1'b0;
 			bck <= 1'b0; ws <= 1'b0; din <= 1'b0;
 		end else begin
 			div <= fall ? 5'd0 : div + 5'd1;
@@ -59,8 +70,10 @@ module audio_i2s (
 					sh  <= {sh[14:0], 1'b0};
 				end
 			end
+			scale <= frame;
+			if (scale) held <= scaled[22:7];
 			if (frame) begin
-				held <= pcm;
+				mix  <= pcm;
 				dc   <= dc + {12'd0, avg} - {12'd0, dc[25:12]};
 				acc  <= {10'd0, mono};
 			end else

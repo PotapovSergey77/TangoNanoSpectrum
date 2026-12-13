@@ -14,6 +14,9 @@
 //   - The volume table moved outside the module (VOL_ADDR/VOL_DATA), so
 //     the two chips of a Turbo Sound pair share one instance instead of
 //     needing two copies that do not fit in this device's M9K blocks.
+//   - The envelope starts from the shape just written, not the one before.
+//   - Noise feedback from bits 0 and 3, as in the chip: with 0 and 2 the
+//     sequence was not of full length.
 //
 // All rights reserved
 //
@@ -132,7 +135,7 @@ module YM2149 (
 	reg             busctrl_re;
 
 	reg     [7:0]   regs [0:15];
-	wire            env_reset;
+	reg             env_reset = 1'b0;
 	reg     [7:0]   ioa_inreg;
 	reg     [7:0]   iob_inreg;
 
@@ -260,7 +263,12 @@ module YM2149 (
 		end
 	end
 
-	assign env_reset = (busctrl_we == 1'b1 && addr[3:0] == 4'hD) ? 1'b1 : 1'b0;
+	// The envelope starts the clock after the shape is in regs[13]. Started
+	// by the strobe itself it took its direction from the shape before:
+	// the first attack after a decay was played as a decay.
+	always @(posedge CLK or negedge RESET_L)
+		if (RESET_L == 1'b0) env_reset <= 1'b0;
+		else                 env_reset <= we_strobe_end && (addr[3:0] == 4'hD);
 
 	always @(*) begin
 		O_DA = 8'b0; // 'X'
@@ -331,7 +339,7 @@ module YM2149 (
 			if (ena_div_noise == 1'b1) begin // divider ena
 				if (noise_gen_cnt >= noise_gen_comp) begin
 					noise_gen_cnt <= 5'b00000;
-					poly17 <= {poly17[0] ^ poly17[2] ^ poly17_zero, poly17[16:1]};
+					poly17 <= {poly17[0] ^ poly17[3] ^ poly17_zero, poly17[16:1]};
 				end else begin
 					noise_gen_cnt <= noise_gen_cnt + 5'b1;
 				end

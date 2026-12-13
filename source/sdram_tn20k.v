@@ -1,15 +1,11 @@
 //
-// sdram_ep4ce.v
+// sdram_tn20k.v
 //
-// sdram controller adapted from the MiST board sdram.v for the
-// EP4CE6E22C8 (OMDAZZ / RZ-EasyFPGA A2.2) development board.
+// sdram controller for the SDRAM inside the GW2AR-18 of the Tang Nano
+// 20K, adapted by way of the EP4CE6 board's from the MiST board sdram.v.
 //
-// The SDRAM chip fitted to this board is a 64Mbit part organised as
-// 4M x 16 x 4 banks (12-bit row address, 8-bit column address) instead
-// of the 256Mbit 16M x 16 x 4 banks (13-bit row, 9-bit column) part used
-// on the original board this core was written for. The board only routes
-// 12 SDRAM address lines (S_A0..S_A11), so the address bus and the
-// row/column split below had to shrink accordingly.
+// The chip is 64Mbit, 2M x 32: four banks, 11-bit row, 8-bit column. The
+// machine still sees eight megabytes of bytes; addr[1:0] picks the lane.
 //
 // Original copyright (c) 2013 Till Harbaum <till@harbaum.org>
 // Licensed under the GNU General Public License v3 (or later).
@@ -17,21 +13,14 @@
 // Adaptation copyright (c) 2026 Sergey Potapov (potapov.sergey.77@gmail.com),
 // released under the same licence.
 //
-// Changes:
-//   - Retargeted from the 256Mbit 16M x 16 x 4 part (13-bit row, 9-bit
-//     column) to this board's 64Mbit 4M x 16 x 4 part (12-bit row,
-//     8-bit column), which is all the twelve routed address lines allow.
-//   - Whole-word output (dout16) alongside the byte, so video can take
-//     two bytes from one access.
-//
 
-module sdram_ep4ce (
+module sdram_tn20k (
 
-	// interface to the SDRAM chip (4M x 16 x 4 banks)
-	inout [15:0]  		sd_data,    // 16 bit bidirectional data bus
-	output reg [11:0]	sd_addr,    // 12 bit multiplexed address bus
-	output reg [1:0] 	sd_dqm,     // two byte masks
-	output reg [1:0] 	sd_ba,      // two banks
+	// interface to the SDRAM chip (2M x 32)
+	inout [31:0]  		sd_data,    // 32 bit bidirectional data bus
+	output reg [10:0]	sd_addr,    // 11 bit multiplexed address bus
+	output reg [3:0] 	sd_dqm,     // four byte masks
+	output reg [1:0] 	sd_ba,      // four banks
 	output 				sd_cs,      // a single chip select
 	output 				sd_we,      // write enable
 	output 				sd_ras,     // row address select
@@ -44,26 +33,39 @@ module sdram_ep4ce (
 
 	input [7:0]  		din,			// data input from chipset/cpu
 	output [7:0]  dout,				// data output to chipset/cpu (registered)
-	output [15:0] dout16,			// the whole word the byte came from
+	output reg    ready = 1'b0,	// the chip is initialised
 	input [24:0]   	addr,       // byte address (addr[22:0] decoded, giving 8MB usable)
 	input 		 		oe,         // cpu/chipset requests read
 	input 		 		we,         // cpu/chipset requests write
-	input				refresh_sync // restart the refresh schedule on its falling edge
+	input				refresh_sync, // restart the refresh schedule on its falling edge
+
+	// A second port, for General Sound: whole 32-bit words in bank 3,
+	// the top two megabytes, which nothing else touches. Its accesses
+	// are threaded between the commands of the first port's in the same
+	// eight clocks, so it costs the machine nothing at all - see below.
+	// A request is b_req differing from b_done; the rest stands still
+	// until b_done follows.
+	input             b_req,
+	input             b_we,
+	input      [18:0] b_addr,     // word address: row, column
+	input      [31:0] b_din,
+	output reg [31:0] b_dout,
+	output reg        b_done = 1'b0
 );
 
 // falling edge on oe/we/rfsh starts state machine
 
 // no burst configured
-localparam RASCAS_DELAY   = 3'd3;   // tRCD=20ns -> 2 cycles@56MHz
+localparam RASCAS_DELAY   = 3'd3;   // tRCD=20ns -> 2 cycles@57MHz
 localparam BURST_LENGTH   = 3'b000; // 000=1, 001=2, 010=4, 011=8
 localparam ACCESS_TYPE    = 1'b0;   // 0=sequential, 1=interleaved
 localparam CAS_LATENCY    = 3'd3;   // 2/3 allowed
 localparam OP_MODE        = 2'b00;  // only 00 (standard operation) allowed
 localparam NO_WRITE_BURST = 1'b1;   // 0= write burst enabled, 1=only single access write
 
-// 12-bit mode register: A11:A10 reserved(0), A9 wburst, A8:A7 opmode,
+// 11-bit mode register: A10 reserved(0), A9 wburst, A8:A7 opmode,
 // A6:A4 cas latency, A3 access type, A2:A0 burst length
-localparam MODE = { 2'b00, NO_WRITE_BURST, OP_MODE, CAS_LATENCY, ACCESS_TYPE, BURST_LENGTH};
+localparam MODE = { 1'b0, NO_WRITE_BURST, OP_MODE, CAS_LATENCY, ACCESS_TYPE, BURST_LENGTH};
 
 
 // ---------------------------------------------------------------------
@@ -80,7 +82,7 @@ localparam STATE_LAST      = 3'd7;   // last state in cycle
 // without it the counter is X in simulation and, because every branch
 // of the condition below tests q, it stays X forever and the
 // controller never issues a single command.
-reg [2:0] q = 3'd0 /* synthesis noprune */;
+reg [2:0] q = 3'd0;
 always @(posedge clk) begin
 	// 56Mhz counter synchronous to 7 Mhz clkref
    // force counter to pass state 5->6 exactly after the rising edge of clkref
@@ -95,13 +97,14 @@ end
 // --------------------------- startup/reset ---------------------------
 // ---------------------------------------------------------------------
 
-// wait 1ms (32 8Mhz cycles) after FPGA config is done before going
-// into normal operation. Initialize the ram in the last 16 reset cycles (cycles 15-0)
-reg [4:0] reset;
+// The chip wants 200us of nothing after power-up. 2047 q cycles are
+// 287us, and the initialisation itself sits in the last of them.
+reg [10:0] reset = 11'h7ff;
 always @(posedge clk) begin
-	if(init)	reset <= 5'h1f;
+	if(init)	reset <= 11'h7ff;
 	else if((q == STATE_LAST) && (reset != 0))
-		reset <= reset - 5'd1;
+		reset <= reset - 11'd1;
+	ready <= !init && (reset == 0);
 end
 
 // ---------------------------------------------------------------------
@@ -127,6 +130,16 @@ assign sd_ras = sd_cmd[2];
 assign sd_cas = sd_cmd[1];
 assign sd_we  = sd_cmd[0];
 
+reg [6:0] refresh_timer = 7'd0;
+reg       refresh_due   = 1'b0;
+reg       refresh_cycle = 1'b0;
+reg       read_cycle    = 1'b0;
+
+reg  b_act  = 1'b0;              // the second port has this cycle
+reg  b_we_r = 1'b0;
+wire b_pend = (b_req != b_done);
+wire b_writing = b_act && b_we_r;   // at q==0: its WRITE has only just gone out
+
 // drive ram data lines when writing, set them as inputs otherwise
 // the eight bits are sent on both bytes ports. Which one's actually
 // written depends on the state of dqm of which only one is active
@@ -145,66 +158,84 @@ assign sd_we  = sd_cmd[0];
 // they were absent in the DivMMC browser at rest - where the CPU reads
 // constantly but hardly writes - and present in BASIC, where the
 // flashing cursor writes.
-assign sd_data = (we && q >= 3'd2 && q <= 3'd4) ?
-	{din, din} : 16'bZZZZZZZZZZZZZZZZ;
-
-// Latch the read data here, at the one phase it is actually on the bus
-// (q=7, measured in simulation), instead of presenting the raw pins and
-// leaving the consumer to sample at exactly the right instant.
 //
-// ep4spectrum.v captures this into mem_do on the falling edge of
-// cpu_cycle - a derived signal on ordinary routing, so on real silicon
-// its skew decides precisely when the data bus is sampled. Combinational
-// dout is only valid for a single ~18ns window, so a small skew samples
-// a neighbouring transaction instead - which can only happen when there
-// IS a neighbouring transaction, i.e. when video is competing for the
-// chip. That matches the board exactly: disabling video's SDRAM reads
-// let an otherwise unchanged build boot, while simulation (where a
-// derived clock has no skew at all) never reproduced the fault.
-// Registered here, dout stays valid for a whole ~143ns q cycle.
-reg [6:0] refresh_timer = 7'd0;
-reg       refresh_due   = 1'b0;
-reg       refresh_cycle = 1'b0;
-reg       read_cycle    = 1'b0;
-
-// Registered, at the one phase the data is actually on the bus (q=7,
-// measured in simulation). Tried combinational as well: with it the
-// board was markedly worse, so the extra hold this gives the consumer
-// matters more than the risk of straddling a neighbouring video read.
-// Captured one clock after the data is launched, not on the launching
-// edge itself. Constraining the interface (see spectrum.sdc) exposed
-// this as a real -6.9ns setup violation on SDRAM_DQ -> here: the part
-// needs up to ~6ns after its clock edge to drive the data out, and the
-// earlier capture edge simply came before that. SDRAM holds read data
-// until tOH past the following edge, so sampling one clock later sits
-// comfortably inside the valid window and gains a full 17.9ns of setup
-// margin. This is invisible in simulation, where the model produces
-// data with no delay at all.
-//
-// read_cycle is assigned at q==0 too, so the value read here is still
-// the finishing cycle's - which is the one whose data this is.
-//
-// Two bytes to a word now, so which half of the bus the byte came from
-// depends on addr[0] of the cycle that is finishing. rd_sel carries it:
-// like read_cycle it is reassigned at q==0 for the cycle just starting,
-// so the value read on this line is still the finishing cycle's.
-reg [7:0]  dout_r;
-reg [15:0] word_r;
-reg        rd_sel = 1'b0;
+// During q==3 and q==4 for the first port, whose WRITE is out in the
+// latter, and during q==0 for the second. From registers, because the
+// second has one clock only and no time in it to spend on logic.
+reg        sd_data_drive = 1'b0;
+reg [31:0] sd_data_out;
 always @(posedge clk) begin
-	if (q == 3'd0 && read_cycle) begin
-		dout_r <= rd_sel ? sd_data[15:8] : sd_data[7:0];
-		word_r <= sd_data;
+	sd_data_drive <= (we && (q == 3'd2 || q == 3'd3)) ||
+	                 (b_act && b_we_r && q == STATE_LAST);
+	sd_data_out   <= (q == STATE_LAST) ? b_din : {4{din}};
+end
+assign sd_data = sd_data_drive ? sd_data_out : 32'bz;
+
+// The second port's place in the cycle. The command bus is free but for
+// q==0 and q==3:
+//
+//   after q   first port     second port
+//   0         ACTIVE
+//   1                        ACTIVE, bank 3
+//   3         READ/WRITE
+//   5                        READ, auto precharge
+//   7         data taken     WRITE, auto precharge
+//   0         (bus left alone)
+//   1                        data taken, b_done
+//
+// The WRITE comes last for a reason. A write to any bank cuts short a
+// read whose data is not out yet, and it used to go out at q==4, one
+// clock behind the first port's READ: the machine then read whatever was
+// left on the bus. Up to a third of its reads were wrong while General
+// Sound was writing - on the board; the memory model did not know the
+// rule until simulation/hwtest/memtest.v found it there.
+//
+// The empty clock in front of the second port's data matters too. The
+// FPGA's registers get their clock some nanoseconds after the pin does,
+// so data is taken late, when the chip has already let go of it; that
+// works only because an idle bus keeps its last value. tb_sdram.v's
+// +LATE is there to show it.
+//
+// After a read bank 3 is precharged again by the next q==0, so a refresh
+// may follow at once. After a write it is not, and the refresh waits for
+// the cycle after. The cycle of a refresh itself is left alone.
+//
+// Always whole words, never masked.
+always @(posedge clk) begin
+	if (q == 3'd1) begin
+		if (b_act) begin
+			b_dout <= sd_data;
+			b_done <= b_req;
+			b_act  <= 1'b0;
+		end else begin
+			b_act  <= b_pend && !refresh_cycle && (reset == 0);
+			b_we_r <= b_we;
+		end
 	end
-	if (q == 3'd0)
-		rd_sel <= addr[0];
+end
+
+
+// READ goes out after the edge that ends q==3 and the chip takes it just
+// before the next one. With a latency of three the data is then on the
+// bus around the edge that ends q==7, and that is where it is taken.
+//
+// dout itself still changes at q==0, as it always has: the arbiter in
+// tn20k_spectrum.v counts its clocks to that moment. read_cycle and
+// rd_sel are reassigned at the same edge for the cycle just starting, so
+// what is read of them here is still the finishing cycle's.
+reg [31:0] word_r;
+reg [7:0]  dout_r;
+reg [1:0]  rd_sel = 2'd0;
+always @(posedge clk) begin
+	if (q == STATE_LAST)
+		word_r <= sd_data;
+	if (q == 3'd0) begin
+		if (read_cycle)
+			dout_r <= word_r[8*rd_sel +: 8];
+		rd_sel <= addr[1:0];
+	end
 end
 assign dout = dout_r;
-
-// The whole word, for a consumer that wants both bytes from one access -
-// video reads consecutive addresses, so every second byte it asks for is
-// already here and costs no cycle at all.
-assign dout16 = word_r;
 
 // ---------------------------------------------------------------------
 // ------------------------- forced refresh ----------------------------
@@ -260,7 +291,7 @@ assign dout16 = word_r;
 //
 // So restart the count at the top of each frame for the machines that
 // need it. refresh_sync is the frame pulse, already gated by machine in
-// ep4spectrum.v, so on the 48K and Pentagon it never arrives and their
+// tn20k_spectrum.v, so on the 48K and Pentagon it never arrives and their
 // schedule is bit-for-bit what it always was.
 reg refresh_sync_d = 1'b0;
 
@@ -277,7 +308,7 @@ always @(posedge clk) begin
 			refresh_timer <= refresh_timer + 7'd1;
 		end
 	end
-	if (q == STATE_CMD_START && refresh_due && !(we || oe))
+	if (q == STATE_CMD_START && refresh_due && !(we || oe) && !b_writing)
 		refresh_due <= 1'b0;
 end
 
@@ -293,9 +324,14 @@ always @(posedge clk) begin
 				sd_addr[10] <= 1'b1;      // precharge all banks
 			end
 
+			// The eight refreshes the chip asks for before the mode.
+			if(reset <= 11 && reset >= 4)
+				sd_cmd <= CMD_AUTO_REFRESH;
+
 			if(reset == 2) begin
 				sd_cmd <= CMD_LOAD_MODE;
 				sd_addr <= MODE;
+				sd_ba <= 2'b00;
 			end
 
 		end
@@ -307,7 +343,7 @@ always @(posedge clk) begin
 		// CAS phase too, otherwise a column access would be issued
 		// against a row that was never opened.
 		if(q == STATE_CMD_START) begin
-			refresh_cycle <= refresh_due && !(we || oe);
+			refresh_cycle <= !(we || oe) && !b_writing && (refresh_due || !b_pend);
 			read_cycle    <= oe && !we;
 
 			// Refresh only when the bus is otherwise idle. Preempting a
@@ -317,20 +353,15 @@ always @(posedge clk) begin
 			// cycles and accesses every 4, that lost roughly one access
 			// in eight on each pass, which showed up as ~37% of a 16K
 			// RAM write/read-back test failing, on all eight data bits.
-			if(refresh_due && !(we || oe)) begin
+			if(refresh_due && !(we || oe) && !b_writing) begin
 				sd_cmd <= CMD_AUTO_REFRESH;
 			end else if(we || oe) begin
-				// RAS phase - 12 bit row address
-				// A byte address maps to half a word now: addr[0] picks
-				// the half and everything above it is the word address,
-				// so row, column and bank all shift up one bit. Same
-				// byte addresses as before, half the chip used, and the
-				// top address bit comes free.
+				// RAS phase - 11 bit row address
 				sd_cmd <= CMD_ACTIVE;
-				sd_addr <= addr[20:9];
+				sd_addr <= addr[20:10];
 				sd_ba <= addr[22:21];
-				sd_dqm <= 2'b00;
-			end else begin
+				sd_dqm <= 4'b0000;
+			end else if (!b_pend && !b_writing) begin
 				// bus idle anyway - may as well refresh
 				sd_cmd <= CMD_AUTO_REFRESH;
 			end
@@ -339,19 +370,29 @@ always @(posedge clk) begin
 		// CAS phase - 8 bit column address, A10 forces auto precharge
 		if(q == STATE_CMD_CONT && !refresh_cycle && (we || oe)) begin
 			sd_cmd <= we?CMD_WRITE:CMD_READ;
-			sd_addr <= { 4'b0100, addr[8:1] };  // auto precharge
-			// The byte is on both halves of the bus; the masks decide
-			// which one is actually written, so the neighbour sharing
-			// the word survives. A masked byte is left untouched, which
-			// is what makes byte writes safe under packing. Reads want
-			// both halves, and get them.
-			//
-			// The chip samples the masks with the write command, and
-			// this is that command. They go back to 00 at the next
-			// cycle's ACTIVE, well before any read data is due.
+			sd_addr <= { 3'b100, addr[9:2] };  // auto precharge
+			sd_ba   <= addr[22:21];
+			// The byte is on all four lanes; the masks decide which is
+			// written, so the neighbours sharing the word survive. The
+			// chip samples them with the write command, and this is that
+			// command. They go back to 0 right after it. Reads take all
+			// four.
 			if (we)
-				sd_dqm <= addr[0] ? 2'b01 : 2'b10;
+				sd_dqm <= ~(4'b0001 << addr[1:0]);
 		end
+
+		if (q == 3'd1 && b_pend && !b_act && !refresh_cycle) begin
+			sd_cmd  <= CMD_ACTIVE;
+			sd_addr <= b_addr[18:8];
+			sd_ba   <= 2'b11;
+		end
+		if (b_act && q == (b_we_r ? STATE_LAST : 3'd5)) begin
+			sd_cmd  <= b_we_r ? CMD_WRITE : CMD_READ;
+			sd_addr <= { 3'b100, b_addr[7:0] };
+			sd_ba   <= 2'b11;
+		end
+		if (q == 3'd4)
+			sd_dqm <= 4'b0000;
 	end
 end
 

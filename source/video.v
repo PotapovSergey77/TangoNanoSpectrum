@@ -15,7 +15,7 @@
 //     port 0xFE takes effect where the ULA puts it.
 //   - Port 0xFF (floating bus) value exported on PORT_FF_ACTIVE/DATA.
 //   - Display fetches turned into a request/acknowledge handshake with
-//     the SDRAM arbiter in ep4spectrum.v, replacing direct reads.
+//     the SDRAM arbiter in tn20k_spectrum.v, replacing direct reads.
 //
 // All rights reserved
 //
@@ -53,6 +53,9 @@
 module video (
 	// Master clock (28 MHz)
 	CLK,
+	// Time standing still for this clock - see HOLD in clocks.v. Only
+	// the one counter here that does not run on CLKEN needs to know.
+	HOLD,
 	// Video domain clock enable (14 MHz)
 	CLKEN,
 	//
@@ -118,12 +121,22 @@ module video (
 	nCSYNC,
 	nHCSYNC,
 	SCANLINE,
+	// The raster itself, for framebuffer.v to find the picture by
+	HCNT,
+	VCNT,
+	HLAST,
+	VLAST,
 
 	// Interrupt to CPU (asserted for 32 T-states, 64 ticks)
 	nIRQ
 );
 
 	input           CLK;
+	input           HOLD;
+	output  [9:0]   HCNT;
+	output  [9:0]   VCNT;
+	output  [9:0]   HLAST;
+	output  [8:0]   VLAST;
 	input           CLKEN;
 	input           MEM_CYC;
 	input           nRESET;
@@ -165,7 +178,7 @@ module video (
 	output  [7:0]   PORT_FF_DATA;
 
 
-	// Machine codes, shared with ep4spectrum.v
+	// Machine codes, shared with tn20k_spectrum.v
 	localparam MACHINE_S48  = 2'd0;   // Sinclair 48K
 	localparam MACHINE_S128 = 2'd1;   // Sinclair 128K
 	localparam MACHINE_S3   = 2'd2;   // Sinclair +2A/+3
@@ -176,7 +189,7 @@ module video (
 	// Its raster, its interrupt and its border were all set against a
 	// real machine and are right; the trims exist for the Sinclair
 	// timings and have no business moving a picture that is already
-	// correct. Gated here rather than in ep4spectrum.v so it holds for
+	// correct. Gated here rather than in tn20k_spectrum.v so it holds for
 	// every user of the trim, a testbench driving the module included.
 	wire signed [11:0] int_adj_eff =
 		(MACHINE == MACHINE_PENT) ? 12'sd0 : $signed(INT_ADJ);
@@ -317,6 +330,10 @@ module video (
 		(MACHINE == MACHINE_PENT) ? 9'd319 :
 		lines228                  ? 9'd310 :
 		                            9'd311;
+	assign HCNT  = hcounter;
+	assign VCNT  = vcounter;
+	assign HLAST = hcount_last;
+	assign VLAST = vline_last;
 	wire signed [12:0] hline = {3'b000, hcount_last} + 13'sd1;
 
 	// Wrapped into the line, so a negative trim near the start of a line
@@ -370,7 +387,7 @@ module video (
 		// The third is T80se. This machine keys contention straight off
 		// MREQ - that is what the late Amstrad gate array does - and
 		// T80se raises MREQ a T-state later than a real Z80, as the note
-		// on T2Write in ep4spectrum.v records. The other machines key on
+		// on T2Write in tn20k_spectrum.v records. The other machines key on
 		// the start of the cycle instead and never meet it; here every
 		// contended access is judged a T-state late without it.
 		(MACHINE == MACHINE_S3)   ? 13'sd8 : 13'sd0;
@@ -479,7 +496,7 @@ module video (
 	// the board to make up for it.
 	//
 	// That was treating the symptom. The walk now starts at the IO cycle's
-	// real T1 (ep4spectrum.v, io_cyc off the microcode's IO_CYC), so the
+	// real T1 (tn20k_spectrum.v, io_cyc off the microcode's IO_CYC), so the
 	// missing T-state is gone at its source and the offset below is zero.
 	//
 	// The pattern was never the problem. ioscan.hex sweeps an OUT to
@@ -647,7 +664,7 @@ module video (
 	//
 	// Two further pixels on top of that, which are a correction for
 	// something outside this file. T2Write=1 on the T80se instance in
-	// ep4spectrum.v moves an OUT's IORQ and WR from T3 into T2, so the
+	// tn20k_spectrum.v moves an OUT's IORQ and WR from T3 into T2, so the
 	// ULA port latches a border write one T-state earlier than it used
 	// to - and a T-state at 3.5MHz is two pixels, which is exactly how
 	// far left the border moved when that went in. The write has to stay
@@ -929,7 +946,9 @@ module video (
 	// than acted on at once - see where it is used below.
 	reg  [2:0] osd_req    = 3'd0;
 
-	always @(posedge CLK or negedge nRESET) begin
+	// Clocked reset, not asynchronous: it loads signals rather than
+	// constants, and Gowin's registers have no such thing.
+	always @(posedge CLK) begin
 		if (nRESET == 1'b0) begin
 			osd_state <= 2'd0;
 			osd_timer <= 7'd0;
@@ -1030,7 +1049,7 @@ module video (
 		(blanking == 1'b0) ? border_out[0] :
 		1'b0;
 	// The line is drawn WITH bright, which changes nothing about how it
-	// looks: ep4spectrum gives OSD_ACTIVE a duty of its own and ignores
+	// looks: tn20k_spectrum gives OSD_ACTIVE a duty of its own and ignores
 	// the colour bits entirely while it is up, and red and blue are zero
 	// here so their brightness cannot show either.
 	//
@@ -1208,7 +1227,7 @@ module video (
 	// decides where a program's border writes land - becomes 14336.
 	//
 	// This is not the one-T-state trim the note above `int_adj` in
-	// ep4spectrum.v warns off. That one cancelled the resampler alone
+	// tn20k_spectrum.v warns off. That one cancelled the resampler alone
 	// and left the geometry a T-state short; this is both, and it is the
 	// interrupt-to-raster phase ula48's top border draws against.
 	//
@@ -1272,7 +1291,7 @@ module video (
 		// back two T-states, one of geometry and one that
 		// cpu_irq_n_sync was eating - a register that clocked nIRQ on
 		// the CPU's own enable. That register is gone,
-		// ep4spectrum.v feeds the core directly now, and half the
+		// tn20k_spectrum.v feeds the core directly now, and half the
 		// compensation went with it while the whole of it stayed here.
 		// The interrupt has been arriving a T-state and three quarters
 		// early ever since: 57351 counts against 57344.
@@ -1541,7 +1560,7 @@ module video (
 	// position of the damage drifts from frame to frame, which is what
 	// the moving artefacts on the board look like.
 	assign VID_REQ_GEN = fetch_gen;
-	// One pulse per discarded late byte, counted in ep4spectrum.v and
+	// One pulse per discarded late byte, counted in tn20k_spectrum.v and
 	// shown on the display so the board can say whether this ever fires.
 	assign VID_STALE = VID_DATA_VALID & (VID_DATA_GEN != fetch_gen);
 
@@ -1626,7 +1645,7 @@ module video (
 			// after the answer survives - which recovered one T-state of
 			// the two instead of both, 14332 to 14333 where the real
 			// machine is at 14335.
-			if (late_age != 5'd0)
+			if (late_age != 5'd0 && HOLD == 1'b0)
 				late_age <= late_age - 5'd1;
 			if (SCR_WR == 1'b1) begin
 				late_a   <= SCR_A;
@@ -1861,7 +1880,11 @@ module video (
 			// sync_off, which is one step (four pixels) on the Sinclair
 			// machines and none on Pentagon. Content sitting closer to
 			// the sync is drawn further left.
-			if (hcounter[9:3] == (7'd76 + sync_off))  hblanking <= 1'b1;
+			//
+			// Blanking now starts at 81 on every machine: the syncs go
+			// nowhere on this board, framebuffer.v takes 48 pixels of
+			// border past the paper, and 76 cut the last of them off.
+			if (hcounter[9:3] == 7'd81)               hblanking <= 1'b1;
 			if (hcounter[9:3] == (7'd82 + sync_off))  hsync     <= 1'b1;
 			if (hcounter[9:3] == (7'd90 + sync_off))  hsync     <= 1'b0;
 			if (hcounter[9:3] == (7'd100 + sync_off)) hblanking <= 1'b0;

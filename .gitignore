@@ -77,3 +77,6 @@ work_*/
 testapp/z80test/*.out
 testapp/z80test/*.lst
 testapp/z80test/*.tap
+
+# Everything build.sh and simulation/tn20k/run.sh make on the way
+build/

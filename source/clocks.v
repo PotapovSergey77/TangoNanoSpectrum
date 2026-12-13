@@ -49,7 +49,7 @@
 //
 
 module clocks (
-	// 28 MHz master clock
+	// 28.5 MHz master clock, 28 or 28.375 effective - see HOLD
 	CLK,
 	// Master reset
 	nRESET,
@@ -73,7 +73,13 @@ module clocks (
 	// clock reference for sdram to sync onto
 	CLK_REF,
 	// one tick per SDRAM cycle boundary, for the CPU/video arbiter
-	CLKEN_SLOT
+	CLKEN_SLOT,
+	// 1 for the 128K family's slightly faster clock, 0 for the 14MHz one
+	RATE128,
+	// high for the four clocks during which every enable is withheld
+	HOLD,
+	// one tick per SDRAM cycle boundary including the dropped ones
+	CLKEN_SLOT_ALL
 );
 
 	input           CLK;
@@ -89,8 +95,35 @@ module clocks (
 	output reg      VID_MEM_SYNC;
 	output reg      CLK_REF;
 	output reg      CLKEN_SLOT;
+	input           RATE128;
+	output reg      HOLD = 1'b0;
+	output reg      CLKEN_SLOT_ALL = 1'b0;
 
+	// Bringing 28.5MHz down to what the machines run at.
+	//
+	// The PLL cannot make 28 or 28.375 (see pll_tn20k.v), so it makes
+	// 28.5 and now and then one slot - four clocks - is dropped: time
+	// passes outside and nothing moves inside, every enable below being
+	// withheld together. One slot in 57 leaves 28.5 * 56/57 = 28MHz
+	// exactly; one in 228 leaves 28.375MHz, which is what the 128K and
+	// +3 were given before.
+	//
+	// The machine cannot see it. All its counters - T-states, raster,
+	// interrupt, contention - step on these enables and stop together.
+	// Outside it is 140ns of jitter, and HDMI does not see that either,
+	// having a framebuffer in between.
+	//
+	// A whole slot, not a clock, because the SDRAM controller runs in
+	// eight-step cycles that keep going regardless. It turns one extra
+	// cycle, which tn20k_spectrum.v leaves idle.
+	//
+	// The low two bits of the counter never stop: they are the
+	// controller's phase reference. Holding the upper two for exactly
+	// four clocks keeps the whole in step.
 	reg     [3:0]   counter;
+	reg     [7:0]   slot_cnt = 8'd0;
+	reg             stall    = 1'b0;
+	wire            drop = (slot_cnt >= (RATE128 ? 8'd226 : 8'd55));
 
 	always @(posedge CLK) begin
 		if (counter[1] == 1'b1)
@@ -103,7 +136,21 @@ module clocks (
 		if (nRESET == 1'b0) begin
 			counter <= 4'b0000;
 		end else begin
-			counter <= counter + 1'b1;
+			counter[1:0] <= counter[1:0] + 1'b1;
+			if (counter[1:0] == 2'b11) begin
+				if (stall == 1'b0 && drop == 1'b1) begin
+					stall    <= 1'b1;
+					slot_cnt <= 8'd0;
+				end else begin
+					stall        <= 1'b0;
+					counter[3:2] <= counter[3:2] + 1'b1;
+					// The slot after a dropped one starts the count.
+					if (stall == 1'b0)
+						slot_cnt <= slot_cnt + 1'b1;
+				end
+			end
+			HOLD           <= stall;
+			CLKEN_SLOT_ALL <= (counter[1:0] == 2'b11);
 
 			if (counter[0] == 1'b1)
 				CLKEN_VID <= 1'b1;
@@ -145,7 +192,7 @@ module clocks (
 			// enables in 5006, matching the 71456-against-71680 T-state
 			// shortfall that stopped Pentagon-timed demos working.
 			// The CPU is now held only when its data genuinely has not
-			// arrived, through WAIT_n off the arbiter in ep4spectrum.v.
+			// arrived, through WAIT_n off the arbiter in tn20k_spectrum.v.
 			// Asserted one clock earlier than the obvious 7/15 so that
 			// the CPU's MREQ lands exactly on an arbiter boundary. The
 			// CPU updates its outputs on the enable, so an enable
@@ -176,6 +223,17 @@ module clocks (
 			2'd2:    CLKEN_CPU <= (counter[0]   == 1'b0);
 			default: CLKEN_CPU <= 1'b1;
 			endcase
+
+			// Last, so that it wins over everything above.
+			if (stall == 1'b1) begin
+				CLKEN_VID    <= 1'b0;
+				CLKEN_PSG    <= 1'b0;
+				CLKEN_DIO    <= 1'b0;
+				CLKEN_MEM    <= 1'b0;
+				VID_MEM_SYNC <= 1'b0;
+				CLKEN_SLOT   <= 1'b0;
+				CLKEN_CPU    <= 1'b0;
+			end
 		end
 	end
 

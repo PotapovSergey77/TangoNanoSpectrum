@@ -1,173 +1,111 @@
-// ZX Spectrum for the EP4CE6E22C8 (OMDAZZ / RZ-EasyFPGA A2.2) dev board
+// ZX Spectrum for the Sipeed Tang Nano 20K (GW2AR-LV18QN88C8/I7)
 //
 // Adapted from spectrum_mist.v (Copyright (c) 2009-2011 Mike Stirling,
 // MiST port by the mist-board project).
 //
 // Copyright (c) 2026 Sergey Potapov (potapov.sergey.77@gmail.com)
 //
-// Written for this board on the basis of spectrum_mist.v. Beyond the
-// port itself, the parts that are new here: the SDRAM arbiter that
-// shares one chip between the CPU and video, the boot-copy state
-// machine that seeds SDRAM from block ROM at power-up, turbo at
-// 3.5/7/14/28 MHz with the speed change landing on a safe boundary,
-// the ULA contention model, machine selection between 48K, 128K/+2,
-// +2A/+3 and Pentagon, and the DivMMC wiring to the SD card breakout.
+// This is the EP4CE6E22C8 (OMDAZZ / RZ-EasyFPGA A2.2) version moved to
+// another board, and the machine in it is the same one: the SDRAM arbiter
+// shared by the CPU and video, turbo, the contention model, the choice
+// between 48K, 128K/+2, +2A/+3 and Pentagon, DivMMC, the Z-Controller and
+// the virtual floppies. Comments that speak of "the board" and of things
+// measured on it mean that one.
 //
-// This board has no ARM IO controller and no SD card slot, unlike the
-// MiST board spectrum_mist.v was written for. Everything that depended on
-// that controller over SPI has been removed:
-//   - user_io.v / osd.v / data_io.v (OSD menu, joystick/status forwarding,
-//     ROM & tape upload over SPI)
-//   - sd_card.v (a *virtual* SD card that proxies sector reads to the ARM
-//     controller's own SD card - meaningless without that controller)
-//   - tape.v (tape playback fed from an SPI upload that no longer exists)
-//
-// Instead:
-//   - The 48K/128K ROM is baked into block RAM at synthesis time (rom48.v/
-//     rom128.v + 48.hex/128.hex), so no upload step is needed to boot.
-//   - The PS/2 keyboard is read directly off the board's PS2 header
-//     (keyboard.v / ps2_intf.v already do this - no SPI forwarding needed).
-//   - VGA only has one pin per colour (VGA_R/G/B), so the OSD's 6-bit path
-//     is gone; the ULA's base R/G/B bit is used directly (8 colours, no
-//     bright/flash shading on screen - bright still affects gameplay logic
-//     since attr[6] is still decoded, it just isn't visible here).
-//   - DivMMC (divmmc.v) is wired straight to 4 free GPIO pins (reused
-//     from the unused I2C header) for an SD card breakout module. The
-//     ESXDOS DivMMC ROM (esxmmc.rom from esxdos.org, baked into
-//     rom_esxdos.v/esxmmc.hex) is copied into SDRAM by a small state
-//     machine at power-up (boot_copy_* below), replacing the MiST IO
-//     controller's SPI upload of the same image - so DivMMC paging is
-//     live unconditionally instead of gated behind an upload flag.
-//   - Sound (AY-3-8912 via YM2149 + beeper) is mixed down to mono and fed
-//     to the board's piezo buzzer through a 1-bit sigma-delta DAC.
-//
-// SDRAM on this board is a 64Mbit (4M x16 x4 bank, 12-bit row / 8-bit
-// column) part, smaller and organised differently than the 256Mbit part
-// the original sdram.v targeted, so sdram_ep4ce.v is used instead.
+// What is different here:
+//   - 27MHz crystal and two PLLs (pll_tn20k.v). The machine's clock is
+//     28.5MHz with whole slots dropped to get 28 or 28.375 (clocks.v).
+//   - The 64Mbit SDRAM is inside the FPGA's package and 32 bits wide
+//     (sdram_tn20k.v). Its ports must keep exactly the names below: the
+//     tools find the bonded pads by them.
+//   - HDMI instead of VGA, through a framebuffer (framebuffer.v,
+//     hdmi_out.v).
+//   - Sound goes out over HDMI (hdmi_audio.v) and to the board's I2S
+//     DAC and amplifier (audio_i2s.v).
+//   - The SD card is the board's own slot.
+//   - PS/2 comes in on two header pins.
+//   - No seven-segment display, and two buttons rather than four.
 
-module ep4spectrum (
-	// 50MHz crystal
-	CLOCK_50,
-
-	// board reset button (active low) and 4 general purpose buttons (active low)
-	RESET_BTN,
-	KEY,
-
-	// LEDs
-	LED,
-
-	// 7-segment "digital tube" display
-	SEG,
-	DIG,
-
-	// VGA - single bit per colour on this board
-	VGA_R,
-	VGA_G,
-	VGA_B,
-	VGA_HS,
-	VGA_VS,
-
-	// SDRAM (64Mbit, 12 address lines)
-	SDRAM_A,
-	SDRAM_DQ,
-	SDRAM_DQML,
-	SDRAM_DQMH,
-	SDRAM_nWE,
-	SDRAM_nCAS,
-	SDRAM_nRAS,
-	SDRAM_nCS,
-	SDRAM_BA,
-	SDRAM_CLK,
-	SDRAM_CKE,
-
-	// PS/2 keyboard
-	PS2_CLK,
-	PS2_DATA,
-
-	// mono audio out to the onboard piezo buzzer
-	BEEP,
-
-	// SPI to an (optional, not yet populated) SD card module for DivMMC/ESXDOS
-	SD_CS,
-	SD_SCK,
-	SD_MOSI,
-	SD_MISO
-);
-
-	// Model to generate
-	// 0 = 48 K (only option that fits EP4CE6's 30 M9K blocks alongside the
-	//     AY volume table - a full 128K ROM alone needs 32 blocks)
-	// 1 = 128 K
-	// 2 = +2A/+3
-	parameter MODEL = 0;
-
+module tn20k_spectrum #(
 	// Simulation only. The boot zeroes 131072 SDRAM locations one per
-	// slot, which is 75ms of modelled time and about five minutes of
-	// waiting per run - all of it before anything interesting happens.
-	// Hardware needs every one of them; a simulator starts its memory
-	// from a known value anyway.
-	parameter SIM = 0;
+	// slot, which is 18ms of modelled time - all of it before anything
+	// interesting happens. Hardware needs every one of them; a simulator
+	// starts its memory from a known value anyway.
+	parameter SIM = 0
+) (
+	input           CLK_27,
 
-	// The AY-3-8912 (via YM2149) is wired in unconditionally below, even
-	// though real 48K Spectrums didn't have one - same "48K + AY" hybrid
-	// used by Pentagon and other clones, chosen because a real 128K ROM
-	// doesn't fit in this device's block RAM (see MODEL comment above).
+	// The two buttons, high while pressed
+	input           BTN_S1,     // reset
+	input           BTN_S2,     // NMI, same as F12
 
-	input           CLOCK_50;
+	output  [5:0]   LED,        // active low
 
-	input           RESET_BTN;
-	input   [3:0]   KEY;
+	// The picture goes to one or the other, the two share pins: LCD is
+	// defined by build.sh --lcd.
+`ifdef LCD
+	output          LCD_CLK,
+	output          LCD_HS,
+	output          LCD_VS,
+	output          LCD_DE,
+	output          LCD_BL,
+	output  [4:0]   LCD_R,
+	output  [5:0]   LCD_G,
+	output  [4:0]   LCD_B,
+`else
+	output          tmds_clk_p,
+	output          tmds_clk_n,
+	output  [2:0]   tmds_d_p,
+	output  [2:0]   tmds_d_n,
+`endif
 
-	output  [3:0]   LED;
+	// SDRAM in the package
+	output          O_sdram_clk,
+	output          O_sdram_cke,
+	output          O_sdram_cs_n,
+	output          O_sdram_cas_n,
+	output          O_sdram_ras_n,
+	output          O_sdram_wen_n,
+	output  [3:0]   O_sdram_dqm,
+	output  [10:0]  O_sdram_addr,
+	output  [1:0]   O_sdram_ba,
+	inout   [31:0]  IO_sdram_dq,
 
-	output  [7:0]   SEG;
-	output  [3:0]   DIG;
+	input           PS2_CLK,
+	input           PS2_DATA,
 
-	output          VGA_R;
-	output          VGA_G;
-	output          VGA_B;
-	output          VGA_HS;
-	output          VGA_VS;
+	output          HP_BCK,
+	output          HP_WS,
+	output          HP_DIN,
+	output          PA_EN,
 
-	output  [11:0]  SDRAM_A;
-	inout   [15:0]  SDRAM_DQ;
-	output          SDRAM_DQML;
-	output          SDRAM_DQMH;
-	output          SDRAM_nWE;
-	output          SDRAM_nCAS;
-	output          SDRAM_nRAS;
-	output          SDRAM_nCS;
-	output  [1:0]   SDRAM_BA;
-	output          SDRAM_CLK;
-	output          SDRAM_CKE;
+	output          SD_CS,
+	output          SD_SCK,
+	output          SD_MOSI,
+	input           SD_MISO,
 
-	input           PS2_CLK;
-	input           PS2_DATA;
-
-	output          BEEP;
-
-	output          SD_CS;
-	output          SD_SCK;
-	output          SD_MOSI;
-	input           SD_MISO;
+	// The configuration flash, read once for General Sound's ROM
+	output          FLASH_CS,
+	output          FLASH_SCK,
+	output          FLASH_SI,
+	input           FLASH_SO,
+	output          FLASH_WP,
+	output          FLASH_HOLD
+);
+	// 48K ROM in block RAM; the others come off the card into SDRAM.
+	localparam MODEL = 0;
 
 	//-------------
 	// Signals
 	//-------------
 
 	// SDRAM interface
-	wire    [1:0]   sdram_dqm;
 	reg     [7:0]   sdram_di;
 	wire    [7:0]   sdram_do;
-	wire   [15:0]   sdram_word;   // the whole word a read came from
+	wire            sdram_ready;
 	reg     [24:0]  sdram_addr;
 	reg             sdram_we;
 	reg             sdram_oe;
-
-	// ZX spectrum video signals (single bit per component on this board)
-	wire            zx_red;
-	wire            zx_green;
-	wire            zx_blue;
 
 	wire    [18:0]  divmmc_lo_addr;
 	wire    [18:0]  divmmc_hi_addr;
@@ -189,18 +127,17 @@ module ep4spectrum (
 	wire    [19:0]  ram_addr;   // assigned below, after ram_page/cpu_a
 	wire    [22:0]  cpu_addr;
 	wire    [18:0]  vid_addr;
-	wire    [7:0]   rom_do;
 	reg     [7:0]   mem_do;
 	wire            ps2_clk;
 	wire            ps2_data;
-	// The ESXDOS ROM is baked in (rom_esxdos.v) and copied into SDRAM at
-	// boot (see boot_copy_* below) instead of being uploaded on request.
-	// esxdos_downloaded only latches true once that copy has actually
-	// finished (boot_copy_active drops back to 0) - NOT unconditionally:
-	// address 0x0000 is a DivMMC trap address hit on every single reset,
-	// so if this were hardwired true from power-on, DivMMC would page in
-	// on the very first boot before the copy had written anything there,
-	// running whatever garbage SDRAM happened to power up with.
+	// The ESXDOS ROM, like every other, comes out of the flash and is in
+	// SDRAM before the CPU runs - see flash_rom.v. esxdos_downloaded
+	// only latches true once that has actually finished - NOT
+	// unconditionally: address 0x0000 is a DivMMC trap address hit on
+	// every single reset, so if this were hardwired true from power-on,
+	// DivMMC would page in on the very first boot before the copy had
+	// written anything there, running whatever garbage SDRAM happened to
+	// power up with.
 	reg     [1:0]   esxdos_downloaded = 2'b00;
 	wire            divmmc_paged_in;
 	wire    [3:0]   divmmc_sram_page;
@@ -352,8 +289,10 @@ module ep4spectrum (
 	// the T-state and the same phase does not suit it.
 	//
 	// It keeps 9 and 0, which is where it was and where it was correct.
-	wire [3:0] bord_phase = (machine == MACHINE_S3) ? 4'd9 : 4'd5;
-	wire [1:0] bord_delay = (machine == MACHINE_S3) ? 2'd0 : 2'd2;
+	//
+	// Assigned below, where `machine` exists.
+	wire [3:0] bord_phase;
+	wire [1:0] bord_delay;
 	// Vertical trim: where the frame sits against the raster, stepped by
 	// Page Up / Page Down. video.v takes this in sixteenths of a line
 	// (INT_VADJ >>> 4), so a step of 16 is exactly one line.
@@ -373,13 +312,15 @@ module ep4spectrum (
 	// below. Declared here, with the other trims, because the block that
 	// steps it on Home/End runs long before that point in the file and
 	// Quartus was accepting the forward reference without wiring it.
-	reg     [1:0]   cont_model = 2'd1;
+	wire    [1:0]   cont_model = 2'd1;
 	// Position of the whole contention window in the line, edges and
 	// pattern together, one CPU T-state a step and signed - so 1F is one
 	// T-state early, not thirty-one late. Stepped by the board's spare
 	// buttons KEY3 and KEY4, sampled slowly so contact bounce does not
 	// run it on.
-	reg     [4:0]   cont_adj = 5'd0;
+	//
+	// This board has no spare buttons, so it stays at zero.
+	wire    [4:0]   cont_adj = 5'd0;
 	// The same again for the IO window on its own, keypad - and +.
 	//
 	// Memory contention is exact now - Tact Meter reads what a real
@@ -389,8 +330,6 @@ module ep4spectrum (
 	// is out by four pixels and the next by eight. A phase error does
 	// not do that; an IO window in the wrong place does, because every
 	// port write meets it at a different point in the pattern.
-	reg     [16:0]  btn_div = 17'd0;
-	reg     [1:0]   btn_prev = 2'b11;
 	wire            key_f3;
 	wire            key_f4;
 	reg             key_f3_d = 1'b0;
@@ -438,6 +377,8 @@ module ep4spectrum (
 	localparam MACHINE_PENT = 2'd3;
 	// Pentagon 128K at power-up.
 	reg     [1:0]   machine = MACHINE_PENT;
+	assign bord_phase = (machine == MACHINE_S3) ? 4'd9 : 4'd5;
+	assign bord_delay = (machine == MACHINE_S3) ? 2'd0 : 2'd2;
 	// Memory size follows the machine: 48K has none of it, the other
 	// three have 128K. Pentagon can additionally be given 1024K on F9.
 	wire            mem128 = (machine != MACHINE_S48);
@@ -486,7 +427,7 @@ module ep4spectrum (
 	wire            divmmc_maps = (divmmc_paged_in | divmmc_conmem) & ~divmmc_down;
 	reg             ext1024 = 1'b0;   // 128K until F9 asks for the megabyte
 
-	// Master clock - 28 MHz
+	// Master clock - 28.5 MHz, 28 or 28.375 effective
 	wire            clk56;
 	wire            pll_locked;
 	// Explicit power-up value. Cyclone IV registers come out of
@@ -626,107 +567,62 @@ module ep4spectrum (
 	wire            divmmc_cs;
 
 	//--------------------------------
-	// PLL
-	// 50 MHz input (board crystal)
-	// 56 MHz sdram controller clock
-	// 56 MHz sdram clock (-2.5 ns phase shifted)
+	// Clocks - see pll_tn20k.v
 	//--------------------------------
+	wire mach_locked, hdmi_locked;
+	wire clk_ser, clk_pix;
 
-	// Two of them, because the machines genuinely run at different
-	// speeds. The 48K's crystal is 14MHz and its CPU 3.5; the 128K, +2,
-	// +2A and +3 take the PAL subcarrier times four, 17.734475MHz, over
-	// five - 3.546895MHz. Pentagon is back on 14MHz, so it sits with the
-	// 48K.
-	//
-	// One PLL cannot do both: 3.5 and 3.546895 stand as 224 to 227, so a
-	// single VCO feeding both through integer post-scalers would have to
-	// run at 12.7GHz. Hence pll_128 alongside, at 56.75MHz.
-	wire a_c0, a_c1, a_c2, a_locked;
-	wire b_c0, b_c1, b_c2, b_locked;
-
-	pll_ep4ce pll (
-		.areset(1'b0),
-		.inclk0(CLOCK_50),
-		.c0(a_c0),
-		.c1(a_c1),
-		.c2(a_c2),
-		.locked(a_locked)
+	pll_machine pll (
+		.clk27(CLK_27),
+		.clk57(clk56),
+		.clk57_sd(O_sdram_clk),
+		.clk28(clk28),
+		.locked(mach_locked)
 	);
-
-	pll_128 pll128 (
-		.areset(1'b0),
-		.inclk0(CLOCK_50),
-		.c0(b_c0),
-		.c1(b_c1),
-		.c2(b_c2),
-		.locked(b_locked)
+`ifdef LCD
+	assign clk_pix     = CLK_27;     // needs no PLL
+	assign clk_ser     = 1'b0;
+	assign hdmi_locked = mach_locked;
+`else
+	pll_hdmi pllh (
+		.clk27(CLK_27),
+		.clk135(clk_ser),
+		.clk_pix(clk_pix),
+		.locked(hdmi_locked)
 	);
+`endif
 
-	assign pll_locked = a_locked & b_locked;
+	// Into the domain it is used in, and not before it has held a while.
+	reg [7:0] lock_cnt = 8'd0;
+	reg       lock_ok  = 1'b0;
+	always @(posedge clock or negedge mach_locked) begin
+		if (mach_locked == 1'b0) begin
+			lock_cnt <= 8'd0;
+			lock_ok  <= 1'b0;
+		end else if (lock_cnt != 8'hff)
+			lock_cnt <= lock_cnt + 8'd1;
+		else
+			lock_ok <= 1'b1;
+	end
+	assign pll_locked = lock_ok;
 
+	// The 128K, +2, +2A and +3 take their clock from the PAL subcarrier
+	// times four over five, 3.546895MHz at the CPU, where the 48K and
+	// Pentagon have 3.5 from a 14MHz crystal. clocks.v makes the one or
+	// the other out of the same PLL output.
 	wire want_128 = (machine == MACHINE_S128) | (machine == MACHINE_S3);
 
-	// A glitch-free mux, and it has to be: the machine is switched on a
-	// running program by design - F5..F8 deliberately do not reset - so
-	// the changeover happens under a live CPU and a live SDRAM. A plain
-	// mux would cut a clock pulse in half somewhere and put both into
-	// undefined states.
-	//
-	// The rule that makes it safe: an enable may only change when every
-	// clock it gates is low. Each PLL gives three - 56MHz, the same
-	// shifted -2.5ns for SDRAM_CLK, and 28MHz - and the moment they are
-	// all low is the falling edge of the 56 with the 28 already low. The
-	// shifted one leads by 2.5ns, so it went low first and is still low.
-	// One enable per PLL then gates all three together, which is what
-	// keeps their phase intact across the switch; three enables switching
-	// independently would not.
-	//
-	// The cross terms are the other half: neither side may enable until
-	// it has seen the other disabled, through a synchroniser because the
-	// two PLLs have no phase relation at all. So the output stops for a
-	// few periods mid-changeover rather than ever glitching. Everything
-	// simply pauses - the CPU, the ULA and the SDRAM controller together,
-	// keeping step with each other.
-	reg a_en = 1'b0, b_en = 1'b0;
-	reg a_sees_b1 = 1'b0, a_sees_b2 = 1'b0;
-	reg b_sees_a1 = 1'b0, b_sees_a2 = 1'b0;
-	reg a_want1 = 1'b0, a_want2 = 1'b0;
-	reg b_want1 = 1'b0, b_want2 = 1'b0;
-
-	always @(negedge a_c0) begin
-		a_sees_b1 <= b_en;
-		a_sees_b2 <= a_sees_b1;
-		a_want1   <= want_128;
-		a_want2   <= a_want1;
-		if (a_c2 == 1'b0)
-			a_en <= ~a_want2 & ~a_sees_b2;
-	end
-
-	always @(negedge b_c0) begin
-		b_sees_a1 <= a_en;
-		b_sees_a2 <= b_sees_a1;
-		b_want1   <= want_128;
-		b_want2   <= b_want1;
-		if (b_c2 == 1'b0)
-			b_en <= b_want2 & ~b_sees_a2;
-	end
-
-	assign clk56     = (a_c0 & a_en) | (b_c0 & b_en);
-	assign SDRAM_CLK = (a_c1 & a_en) | (b_c1 & b_en);
-	assign clk28     = (a_c2 & a_en) | (b_c2 & b_en);
-
-	// The system clock comes from its own PLL output rather than from
-	// dividing the SDRAM clock.
-	//
-	// Dividing tied the two together: the memory could only run at a
-	// whole multiple of 28MHz - 84, 112, 140 and nothing between. It
-	// also fixed the PLL's VCO configuration, and that configuration is
-	// what made the phase grid too coarse to close 112MHz, where the
-	// output path finished 76ps short with no shift left to give it.
-	//
-	// Both outputs come from the same PLL, so they stay phase-related
-	// and the crossing between them is as safe as it was.
 	assign clock = clk28;
+
+	// The four clocks of a dropped slot, and the SDRAM cycle that goes
+	// with them. A cycle boundary at which the arbiter gets no tick leads
+	// into a cycle nobody asked for; flagged on the same edge cur_own
+	// would have changed on, so the controller sees it the same way.
+	wire       hold;
+	wire       slot_tick_all;
+	reg        sdram_skip = 1'b0;
+	always @(posedge clock)
+		if (slot_tick_all == 1'b1) sdram_skip <= ~slot_tick;
 
 	// Clock enable logic
 	clocks clken (
@@ -741,20 +637,34 @@ module ep4spectrum (
 		.CLKEN_VID(vid_clken),
 		.VID_MEM_SYNC(vid_mem_sync),
 		.CLK_REF(clk_ref),
-		.CLKEN_SLOT(slot_tick)
+		.CLKEN_SLOT(slot_tick),
+		.RATE128(want_128),
+		.HOLD(hold),
+		.CLKEN_SLOT_ALL(slot_tick_all)
 	);
 
 	// SDRAM
-	sdram_ep4ce sdr (
+	wire        gsm_req, gsm_we, gsm_done;
+	wire [18:0] gsm_addr;
+	wire [31:0] gsm_din, gsm_dout;
+	sdram_tn20k sdr (
 		// RAM chip
-		.sd_data(SDRAM_DQ),
-		.sd_addr(SDRAM_A),
-		.sd_dqm(sdram_dqm),
-		.sd_cs(SDRAM_nCS),
-		.sd_ba(SDRAM_BA),
-		.sd_we(SDRAM_nWE),
-		.sd_ras(SDRAM_nRAS),
-		.sd_cas(SDRAM_nCAS),
+		.sd_data(IO_sdram_dq),
+		.sd_addr(O_sdram_addr),
+		.sd_dqm(O_sdram_dqm),
+		.sd_cs(O_sdram_cs_n),
+		.sd_ba(O_sdram_ba),
+		.sd_we(O_sdram_wen_n),
+		.sd_ras(O_sdram_ras_n),
+		.sd_cas(O_sdram_cas_n),
+
+		// General Sound, in bank 3
+		.b_req(gsm_req),
+		.b_we(gsm_we),
+		.b_addr(gsm_addr),
+		.b_din(gsm_din),
+		.b_dout(gsm_dout),
+		.b_done(gsm_done),
 
 		// System
 		.clk(clk56),
@@ -764,7 +674,7 @@ module ep4spectrum (
 		// cpu interface
 		.din(sdram_di),
 		.dout(sdram_do),
-		.dout16(sdram_word),
+		.ready(sdram_ready),
 		.addr(sdram_addr),
 		.we(sdram_we),
 		.oe(sdram_oe),
@@ -781,85 +691,41 @@ module ep4spectrum (
 		// constant 1 and the schedule is untouched.
 		.refresh_sync(vid_vsync_n | ~want_128)
 	);
-	assign SDRAM_DQMH = sdram_dqm[1];
-	assign SDRAM_DQML = sdram_dqm[0];
 	// SDRAM clock always enabled
-	assign SDRAM_CKE = 1'b1;
+	assign O_sdram_cke = 1'b1;
 
 	//--------------------------------------------------------------
-	// One-time copy of the embedded ESXDOS ROM (rom_esxdos.v) into the
-	// SDRAM location DivMMC's low ROM mapping reads from (conmem=0,
-	// mapram=0: {6'b000000, addr[12:0]} within the ROM half of the
-	// address space). Replaces the MiST IO controller's SPI upload of
-	// this same image. Runs while the CPU is still held in reset (see
-	// reset_cond) so it never contends with the CPU for the bus. A short
-	// settle delay after pll_locked lets sdram_ep4ce.v finish its own
-	// internal init sequence first, so the first few bytes aren't
-	// silently dropped.
+	// Filling the SDRAM at power-up, with the CPU held in reset and off
+	// the bus: first the DivMMC pages to zero, then every ROM out of the
+	// flash.
 	//--------------------------------------------------------------
-	reg  [9:0]  boot_settle_cnt = 10'd0;
+	//
+	// The controller says when it is done now. Counting 36us here was
+	// enough for an initialisation that took four; this one waits out
+	// the chip's 200us first.
+	reg         boot_ready_s     = 1'b0;
 	reg         boot_settle_done = 1'b0;
 	always @(posedge clock) begin
-		if (pll_locked == 1'b0) begin
-			boot_settle_cnt <= 10'd0;
-			boot_settle_done <= 1'b0;
-		end else if (boot_settle_done == 1'b0) begin
-			if (boot_settle_cnt == 10'd1023)
-				boot_settle_done <= 1'b1;
-			else
-				boot_settle_cnt <= boot_settle_cnt + 10'd1;
-		end
+		boot_ready_s     <= sdram_ready & pll_locked;
+		boot_settle_done <= boot_ready_s;
 	end
 
-	// boot_copy_addr[12:0] = byte offset into the ESXDOS ROM image.
-	// boot_copy_addr[13]   = pass select: 0 = write to the fixed ROM
-	//   location divmmc_lo_addr uses with conmem=0/mapram=0, 1 = write the
-	//   SAME bytes again to the mapram location (conmem=0/mapram=1,
-	//   {6'b010011,...}). Real ESXDOS copies its own ROM into mapram and
-	//   switches there as part of normal init (so it can self-patch at
-	//   runtime) - without this second pass it would find that area empty
-	//   and run garbage the moment it switches, regardless of whether an
-	//   SD card is even present.
 	reg         boot_zero_active = 1'b1;
-	reg         boot_copy_active = 1'b1;
-	reg  [14:0] boot_copy_addr = 15'd0;
-	wire [7:0]  boot_copy_rom_do;
+	wire        from_ok;         // every ROM is in, see below
 
-	// The write request is presented for a whole CPU slot rather than
-	// pulsed, so address and data stay put for the entire SDRAM
-	// transaction (see the pacing comment on the state machine below).
-	// ZERO FIRST, THEN COPY. It used to be the other way round, and the
-	// two passes overlapped: the zeroing covers DivMMC RAM pages 0 to 15
-	// as {2'b11, 2'b01, page, offset}, and the mapram copy writes
+	// ZERO FIRST, THEN COPY. The zeroing covers DivMMC RAM pages 0 to 15
+	// as {2'b11, 2'b01, page, offset}, and ESXDOS's second copy goes to
 	// {2'b11, 6'b010011, offset} - which for page 3 is the same eight
-	// leading bits, 11010011. So the copy carefully seeded bank 3 with
-	// the ESXDOS image and the zeroing then wiped it, every boot, and the
-	// mapram pass was doing nothing at all.
+	// leading bits, 11010011. The other way round the copy carefully
+	// seeded bank 3 with the image and the zeroing then wiped it.
 	//
 	// Nothing noticed because nothing used bank 3: MAPRAM was never set.
 	// The moment it was, $0000-$1FFF became eight kilobytes of zeros and
 	// the machine came up with a black screen.
-	//
-	// Simulation could not have caught it either - tb_top.v pokes the
-	// image into both locations itself and then forces the copy counter
-	// to the end, so bank 3 is populated there whatever the hardware
-	// does.
-	wire        boot_copy_wr = boot_copy_active & ~boot_zero_active
-	                           & boot_settle_done;
 
-	// Second boot phase: zero the DivMMC sram pages (see the state
-	// machine below for why).
+	// Zeroing the DivMMC sram pages (see below for why).
 	reg  [16:0] boot_zero_addr   = 17'd0;
 	wire        boot_zero_wr = boot_zero_active & boot_settle_done;
-
-	// During the boot copy the ROM follows the copy counter; afterwards
-	// it follows the CPU, so the DivMMC fixed 8K can be served straight
-	// from block RAM (see the cpu_di mux).
-	rom_esxdos rom_esx (
-		.address(boot_copy_addr[12:0]),
-		.clock(clock),
-		.q(boot_copy_rom_do)
-	);
 
 	// Advance exactly one byte per CPU slot, at the end of the slot.
 	//
@@ -868,7 +734,7 @@ module ep4spectrum (
 	// consecutive 56MHz clocks (counter 7, 8 and 9), so a
 	// `posedge clock, if (mem_clken)` block fires three times back to
 	// back and the address ran three bytes ahead inside a single slot.
-	// sdram_ep4ce.v needs the address stable across its whole 8-clock
+	// sdram_tn20k.v needs the address stable across its whole 8-clock
 	// RAS->CAS sequence, so the row it opened and the column it wrote
 	// belonged to different addresses. Together with the write address
 	// being delayed a tick while the ROM data behind it was not, every
@@ -879,9 +745,8 @@ module ep4spectrum (
 	// Keying off cpu_cycle instead gives the same address/data stability
 	// discipline the CPU's own SDRAM accesses get.
 	always @(posedge clock) begin
-		if (pll_locked == 1'b0) begin
-			boot_copy_active    <= 1'b1;
-			boot_copy_addr      <= 15'd0;
+		// Not once the ROMs are in: one of them is among those pages.
+		if (pll_locked == 1'b0 && from_ok == 1'b0) begin
 			boot_zero_active    <= 1'b1;
 			boot_zero_addr      <= 17'd0;
 		end else begin
@@ -905,65 +770,52 @@ module ep4spectrum (
 				else
 					boot_zero_addr <= boot_zero_addr + 17'd1;
 			end
-			if (slot_tick == 1'b1
-			    && boot_copy_active == 1'b1 && boot_zero_active == 1'b0
-			    && boot_settle_done == 1'b1) begin
-				if (boot_copy_addr == 15'd16383)
-					boot_copy_active <= 1'b0;
-				else
-					boot_copy_addr <= boot_copy_addr + 15'd1;
+		end
+	end
+
+	// The ROMs, out of the flash once the zeroing has left the bus - see
+	// flash_rom.v, which says where each goes. The CPU waits in reset
+	// for them, and for ever if they are not there: there is nothing for
+	// it to run. LED4 stays dark then.
+	//
+	// The loader's byte is taken on a slot tick and held for the slot,
+	// the discipline everything else on this port keeps.
+	wire        from_req;
+	wire [19:0] from_addr;
+	wire [7:0]  from_dout;
+	reg         from_wr      = 1'b0;
+	reg  [19:0] from_addr_h  = 20'd0;
+	reg  [7:0]  from_dout_h  = 8'd0;
+	always @(posedge clock) begin
+		if (slot_tick == 1'b1) begin
+			from_wr <= from_req;
+			if (from_req == 1'b1) begin
+				from_addr_h <= from_addr;
+				from_dout_h <= from_dout;
 			end
 		end
 	end
 
-	// esxdos_downloaded only turns (and stays) on once the copy above has
-	// actually finished - see the comment by its declaration for why this
-	// can't just be a permanent constant.
+	// esxdos_downloaded only turns (and stays) on once they are in - see
+	// the comment by its declaration for why this can't just be a
+	// permanent constant.
 	always @(posedge clock) begin
 		if (pll_locked == 1'b0)
 			esxdos_downloaded <= 2'b00;
-		else if (boot_copy_active == 1'b0 && boot_zero_active == 1'b0)
+		else if (from_ok == 1'b1)
 			esxdos_downloaded <= 2'b11;
 	end
 
-	// embedded rom
-	generate
-	if (MODEL == 0) begin : rom_inst_48k
-		rom48 rom (
-			.address(rom_addr[13:0]),
-			.clock(clock),        // see note below on why not psg_clken
-			.q(rom_do)
-		);
-	end else begin : rom_inst_128k
-		rom128 rom (
-			.address(rom_addr[14:0]),
-			.clock(clock),        // see note below on why not psg_clken
-			.q(rom_do)
-		);
-	end
-	endgenerate
-
-	// LEDs on this board are active-low (confirmed on hardware: tying a
-	// pin to constant 0 lit it, not 1 as previously assumed).
-	// Board silkscreen numbers these in reverse of the LED[] index (its
-	// "LED1" is this code's LED[3], pin 84) - user wants the CS
-	// indicator specifically on silkscreen LED1, i.e. LED[3] here.
-	// DIAGNOSTIC: silkscreen LED1 (= LED[3]) lights when the readback
-	// verify has COMPLETED. Without this the displayed mismatch count is
-	// ambiguous - a count of 0000 reads the same whether every byte
-	// matched or the verify never ran at all (in which case the CPU is
-	// also still held in reset, which is exactly what happened).
-
-	// Tracks the M1 edge for the PC display sampler further down.
-
-	// Silkscreen numbering runs opposite to the LED[] index, so LED[3]
-	// is the leftmost lamp (silkscreen LED1) and LED[0] the rightmost
-	// (silkscreen LED4). Active low.
+	// Active low.
 	//
-	//   LED1, leftmost  - SD card access
-	//   LED2, LED3      - contention mode: both dark full, LED2 memory
-	//                     only, LED3 off
-	//   LED4, rightmost - Pentagon 1024K extension on
+	//   LED0  Pentagon 1024K extension on
+	//   LED1  HDMI frame locked to the machine's, or the LCD's picture
+	//         enlarged (Scroll Lock)
+	//   LED2  DivMMC automapper switched off (F10)
+	//   LED3  SD card access
+	//   LED4  CPU running (out of reset)
+	//   LED5  both PLLs locked
+	reg        genlock = 1'b0;   // Scroll Lock, see below
 	wire       zc_act;
 	// Whoever is actually driving the card, not always DivMMC - on a
 	// machine running a ROM out of the slots that is the Z-Controller.
@@ -979,19 +831,27 @@ module ep4spectrum (
 		else if (zc_act_cnt != 22'd0)   zc_act_cnt <= zc_act_cnt - 22'd1;
 	end
 	assign LED[3] = pent_from_sd ? ~(zc_act_cnt != 22'd0) : divmmc_cs;
-	// Silkscreen LED2 now says the DivMMC automapper is switched off,
-	// because a toggle with no indication is a toggle nobody can read.
-	// LED3 stays dark; both used to carry the contention mode, which no
-	// longer exists.
 	assign LED[2] = divmmc_armed;
-	assign LED[1] = 1'b1;
+	assign LED[1] = ~genlock;
+	assign LED[4] = ~reset_n;
+	assign LED[5] = ~(mach_locked & hdmi_locked);
 	assign LED[0] = ~ext1024;
 
 	// ULA "ear" input (tape in) - no tape hardware on this board, keep idle
 	assign ula_ear_in = 1'b1;
 
-	// KEY[0] = board button S1 -> computer reset (also see reset_cond)
-	// KEY[1] = board button S2, unusable: pin 89 floats (see nmi_trigger)
+	// The two buttons, sampled every 4.6ms, which is slower than they
+	// bounce.
+	reg [16:0] btn_div = 17'd0;
+	reg        btn_s1 = 1'b0, btn_s2 = 1'b0;
+	always @(posedge clock) begin
+		btn_div <= btn_div + 17'd1;
+		if (btn_div == 17'd0) begin
+			btn_s1 <= BTN_S1;
+			btn_s2 <= BTN_S2;
+		end
+	end
+
 	// Keys that step or toggle something have to act on the press, not
 	// on the level.
 	//
@@ -1011,7 +871,6 @@ module ep4spectrum (
 	// the interrupt position and line, which was set aside once no trim
 	// could satisfy two demos at once - the interrupt now sits at the
 	// value the published 14336 T-states give and is not adjustable.
-	// The contention window on KEY2/KEY3 is still there.
 	always @(posedge clock) begin
 		key_f1_d <= key_f1;
 		key_f2_d <= key_f2;
@@ -1023,17 +882,6 @@ module ep4spectrum (
 			cpu_speed_req <= 2'd2;
 		else if (key_f4 == 1'b1 && key_f4_d == 1'b0)
 			cpu_speed_req <= 2'd3;
-		btn_div <= btn_div + 17'd1;
-		if (btn_div == 17'd0) begin
-			// KEY[3:2] move the contention window,
-			// sampled on this slow tick - about every 4.7ms.
-			btn_prev <= KEY[3:2];
-			if (btn_prev[0] == 1'b1 && KEY[2] == 1'b0) begin
-				cont_adj <= cont_adj - 5'd1;
-			end else if (btn_prev[1] == 1'b1 && KEY[3] == 1'b0) begin
-				cont_adj <= cont_adj + 5'd1;
-			end
-		end
 		key_f3_d <= key_f3;
 		key_f4_d <= key_f4;
 
@@ -1079,53 +927,23 @@ module ep4spectrum (
 	wire osd_keys = key_f1 | key_f2 | key_f3 | key_f4
 	                | key_f5 | key_f6 | key_f7 | key_f8 | key_f9
 	                | key_prtscr;   // Print Screen just asks the question
-	// Scroll Lock switches the output between the native 15.625 kHz the
-	// ULA produces and a scan-doubled 31 kHz for monitors that will not
-	// take the slow one. The doubling happens inside video.v; here it is
-	// only which sync goes to the pins - composite on VGA_HS with VGA_VS
-	// idle for 15 kHz, separate H and V for 31.
-	reg  vga_mode   = 1'b0;
+	// Scroll Lock used to choose between 15 and 31kHz. HDMI has no such
+	// choice, so it picks whether the HDMI frame is the standard 50Hz one
+	// or follows the machine's - see GENLOCK in hdmi_out.v. With the LCD,
+	// which always follows, it picks the size of the picture.
 	reg  key_scroll_d = 1'b0;
 	always @(posedge clock) begin
 		key_scroll_d <= key_scroll;
 		if (key_scroll == 1'b1 && key_scroll_d == 1'b0)
-			vga_mode <= ~vga_mode;
+			genlock <= ~genlock;
 	end
 
 	reg  osd_keys_d = 1'b0;
-	// The mode reaches video.v only at a frame boundary.
-	//
-	// Changing it mid-frame leaves the video counters in a state they do
-	// not come out of: the step size and the forced low bit change on the
-	// way through a line, and the fetch sequencer can be left holding a
-	// request that never completes. On the board that showed as 15kHz
-	// staying wrong after a few trips to 31kHz and back - a switch that
-	// leaves a mark is a switch applied at the wrong moment.
-	reg vga_applied = 1'b0;
-	reg vs_prev     = 1'b1;
-	always @(posedge clock) begin
-		vs_prev <= vid_vsync_n;
-		if (vs_prev == 1'b1 && vid_vsync_n == 1'b0)
-			vga_applied <= vga_mode;
-	end
 	always @(posedge clock) osd_keys_d <= osd_keys;
 	wire osd_poke = osd_keys & ~osd_keys_d;
-	// F12 alone. The board button is out of the NMI path.
-	//
-	// KEY[1] cannot be read: pin 89 has no pull-up and Quartus refuses
-	// to give it one - "weak pullup not supported by this pin location",
-	// a hard fitter error, tried again and confirmed. The input floats.
-	//
-	// Wiring it up has now been attempted twice. The second attempt made
-	// btn_nmi a one-tick pulse behind a four-sample filter, specifically
-	// so that a stuck pin could not park the trigger and block F12 the
-	// way the first attempt did. It still came back as "NMI works on the
-	// second press, not the first" on the board - the drifting pin
-	// spends the first press somewhere of its own.
-	//
-	// A floating input driving an interrupt is worse than no button. If
-	// S2 is wanted it needs a pull-up resistor on the board itself.
-	wire nmi_trigger = key_f12;
+	// F12, or the board's button S2.
+	wire key_nmi     = key_f12 | btn_s2;
+	wire nmi_trigger = key_nmi;
 
 	// CPU
 	//
@@ -1666,8 +1484,17 @@ module ep4spectrum (
 	// this timing was designed for. (The monitor sync theory was wrong -
 	// the real bug was DivMMC paging into never-written SDRAM, see
 	// esxdos_downloaded above.)
+	wire       ram_write;   // assigned beside the arbiter
+	wire [9:0] vid_hcnt, vid_vcnt, vid_hlast;
+	wire [8:0] vid_vlast;
+	wire       vid_osd_active;
 	video vid (
 		.CLK(clock),
+		.HOLD(hold),
+		.HCNT(vid_hcnt),
+		.VCNT(vid_vcnt),
+		.HLAST(vid_hlast),
+		.VLAST(vid_vlast),
 		.CLKEN(vid_clken),
 		.MEM_CYC(vid_mem_sync),
 		.nRESET(reset_n),
@@ -1834,15 +1661,81 @@ module ep4spectrum (
 	assign psg_bdir = psg_enable & cpu_rd_n;
 	assign psg_bc1 = psg_enable & cpu_a[14];
 
-	// mix AY output with the beeper (average the two 8-bit sources) and
-	// drive the board's piezo buzzer through a single 1-bit sigma-delta DAC
+	// General Sound - see general_sound.v. In the machine only if its ROM
+	// was found in the flash; without it the two ports are nobody's.
+	wire        gs_present, gs_loaded;
+	wire        gsl_req, gsc_req, gsc_we;
+	wire [12:0] gsl_addr;
+	wire [18:0] gsc_addr;
+	wire [31:0] gsl_dout, gsc_dout;
+	wire [7:0]  gs_do;
+	wire signed [14:0] gs_l, gs_r;
+	wire        gs_enable = gs_present & (~cpu_ioreq_n) & cpu_m1_n
+	                      & (cpu_a[7:4] == 4'b1011) & (cpu_a[2:0] == 3'b011);
+	assign FLASH_WP   = 1'b1;
+	assign FLASH_HOLD = 1'b1;
+	flash_rom #(.ROM_LEN(SIM ? 2048 : 196608)) roms (
+		.clk(clock),
+		.go(sdram_ready),
+		.f_cs(FLASH_CS),
+		.f_sck(FLASH_SCK),
+		.f_si(FLASH_SI),
+		.f_so(FLASH_SO),
+		.m_req(gsl_req),
+		.m_addr(gsl_addr),
+		.m_dout(gsl_dout),
+		.done(gs_loaded),
+		.ok(gs_present),
+		.rom_go(~boot_zero_active),
+		.rom_req(from_req),
+		.rom_ack(slot_tick),
+		.rom_addr(from_addr),
+		.rom_dout(from_dout),
+		.rom_done(),
+		.rom_ok(from_ok)
+	);
+	// The loader first and then the card, never both. Each asks by
+	// changing its line, so the two lines together are their XOR; the
+	// loader changes its own an even number of times.
+	assign gsm_req  = gsl_req ^ gsc_req;
+	assign gsm_we   = gs_loaded ? gsc_we   : 1'b1;
+	assign gsm_addr = gs_loaded ? gsc_addr : {6'd0, gsl_addr};
+	assign gsm_din  = gs_loaded ? gsc_dout : gsl_dout;
+	reg gs_reset_n = 1'b0;
+	always @(posedge clock) gs_reset_n <= reset_n & gs_present;
+	general_sound gs (
+		.clk(clock),
+		.reset_n(gs_reset_n),
+		.cs(gs_enable),
+		.a3(cpu_a[3]),
+		.rd(~cpu_rd_n),
+		.wr(~cpu_wr_n),
+		.din(cpu_do),
+		.dout(gs_do),
+		.m_req(gsc_req),
+		.m_we(gsc_we),
+		.m_addr(gsc_addr),
+		.m_dout(gsc_dout),
+		.m_din(gsm_dout),
+		.m_done(gsm_done),
+		.left(gs_l),
+		.right(gs_r)
+	);
+
+	// AY and beeper together, to the board's I2S DAC and amplifier and,
+	// further down, into the HDMI stream.
 	wire [7:0] beeper_aout = {ula_ear_out, ula_mic_out, ula_ear_in, 5'b00000};
 	wire [8:0] mono_sum = psg_aout + beeper_aout;
-	sigma_delta_dac dac_mono (
-		.CLK(clock),
-		.RESET(~reset_n),
-		.DACin(mono_sum[8:1]),
-		.DACout(BEEP)
+	assign PA_EN = 1'b1;
+	audio_i2s snd (
+		.clk(clock),
+		.resetn(pll_locked),
+		.mono(mono_sum),
+		.gs_l(gs_l),
+		.gs_r(gs_r),
+		.bck(HP_BCK),
+		.ws(HP_WS),
+		.din(HP_DIN)
 	);
 
 	// Which ROM has to be selected before ESXDOS's entry points count.
@@ -1920,8 +1813,8 @@ module ep4spectrum (
 			// Cleared by reset, which is the natural way back: F11 puts
 			// the machine on its own ROM again with TR-DOS and the
 			// Z-Controller back in place.
-			key_f12_d <= key_f12;
-			if (key_f12 == 1'b1 && key_f12_d == 1'b0)
+			key_f12_d <= key_nmi;
+			if (key_nmi == 1'b1 && key_f12_d == 1'b0)
 				divmmc_takeover <= 1'b1;
 		end
 	end
@@ -2004,7 +1897,8 @@ module ep4spectrum (
 	wire       zc_ports = zc_enable & ((cpu_a[7:0] == 8'h57)
 	                                 | (cpu_a[7:0] == 8'h77));
 	reg        card_to_divmmc = 1'b1;
-	always @(posedge clock or negedge reset_n) begin
+	// Clocked reset: it loads a signal, see rom_from_sd.
+	always @(posedge clock) begin
 		if (reset_n == 1'b0)
 			card_to_divmmc <= ~pent_from_sd;
 		else if (divmmc_maps == 1'b1 || divmmc_takeover == 1'b1)
@@ -2019,17 +1913,16 @@ module ep4spectrum (
 	assign divmmc_miso = SD_MISO;
 
 	// Asynchronous reset
-	// System is reset by the board's reset button or PLL being out of lock
+	// System is reset by button S1 or PLL being out of lock
 
 	// delay reset so sdram can be initialized etc. especially clearing the
 	// divmmc ram after esxdos upload needs some time (9.3ms)
-	// F8 (PS/2 keyboard) or board button S1 resets the computer, in
-	// addition to the board's own RESET_BTN. Also held while the ESXDOS
-	// ROM is still being copied into SDRAM (boot_copy_active below) so the
-	// CPU can never page DivMMC in before that content is valid - the very
-	// first instruction fetch after reset (address 0x0000) is one of
-	// divmmc.v's auto-page-in trap addresses.
-	wire reset_cond = (pll_locked == 1'b0) || (RESET_BTN == 1'b0) || (key_f11 == 1'b1) || (KEY[0] == 1'b0) || (boot_copy_active == 1'b1) || (boot_zero_active == 1'b1);
+	// F11 (PS/2 keyboard) or board button S1 resets the computer. Also
+	// held until the ROMs are in SDRAM, so the CPU can never page DivMMC
+	// in before that content is valid - the very first instruction fetch
+	// after reset (address 0x0000) is one of divmmc.v's auto-page-in trap
+	// addresses.
+	wire reset_cond = (pll_locked == 1'b0) || (key_f11 == 1'b1) || (btn_s1 == 1'b1) || (from_ok == 1'b0);
 	reg [24:0] reset_cnt = 25'd32000000;
 	always @(posedge clock) begin
 		if (reset_cond) begin
@@ -2197,6 +2090,9 @@ module ep4spectrum (
 	//   slot 0  128K/+2    rom_addr 0x00000  32K   2 banks
 	//   slot 1  Pentagon   rom_addr 0x10000  64K   4 banks
 	//   slot 2  +2A/+3     rom_addr 0x20000  64K   4 banks
+	//
+	// and in the gap after slot 0, out of the loader's reach, the 48K's
+	// own ROM at 0x08000.
 	//   slot 3  disk image - not here, it goes through cpu_addr
 	//
 	// Slot 2 was TR-DOS and is the +2A/+3's now. TR-DOS stopped being a
@@ -2245,7 +2141,7 @@ module ep4spectrum (
 	end
 
 	// A machine reads its ROM out of SDRAM only once its slot says it has
-	// been filled. Unfilled, it falls back to the 48K image in block RAM -
+	// been filled. Unfilled, it falls back to the 48K image -
 	// which is the behaviour before any of this existed, so a card with no
 	// ROM files on it still boots and can print the error saying so.
 	// The filled flags get a block of their own, with NO reset in it.
@@ -2276,8 +2172,19 @@ module ep4spectrum (
 	// while gating on the clock enable made the one bit that decides
 	// which ROM the machine boots depend on where a contention stall
 	// happened to fall. That is a coin toss, not a decode.
+	//
+	// The images from the flash are in their slots before the CPU has
+	// run at all, but the slots are marked only as it leaves the first
+	// reset, which is after rom_from_sd has looked. So power-up still
+	// comes up in ESXDOS, and the next reset on the machine's own ROM -
+	// the same as when a command off the card filled them. romload still
+	// works, and what it loads replaces these.
+	reg from_marked = 1'b0;
 	always @(posedge clock) begin
-		if (key_f11 == 1'b1 && key_space == 1'b1)
+		if (from_marked == 1'b0 && reset_n == 1'b1) begin
+			from_marked <= 1'b1;
+			rom_slot_filled[2:0] <= 3'b111;
+		end else if (key_f11 == 1'b1 && key_space == 1'b1)
 			rom_slot_filled <= 4'b0000;
 		else if (romld_ctl_enable == 1'b1 && cpu_wr_n == 1'b0) begin
 			if (cpu_do[3] == 1'b1) rom_slot_filled[cpu_do[1:0]] <= 1'b1;
@@ -2480,7 +2387,7 @@ module ep4spectrum (
 	// completely differently. Clocking it from the real 28MHz clock and
 	// instant while putting the path under proper timing analysis.
 	// Captured one clock after the end of the CPU's slot, not on the edge
-	// itself: sdram_ep4ce.v now latches read data internally at its q==0,
+	// itself: sdram_tn20k.v now latches read data internally at its q==0,
 	// which lands just after cpu_cycle has already fallen. Sampling on
 	// the falling edge therefore picked up the *previous* transaction's
 	// byte - on the board that showed as the CPU fetching a constant
@@ -2540,7 +2447,7 @@ module ep4spectrum (
 
 	wire ext_ram_write = (rom_enable & esxdos_downloaded[1] & divmmc_maps & divmmc_write) & ~cpu_wr_n;
 	wire int_ram_write = ram_enable & ~cpu_wr_n;
-	wire ram_write = int_ram_write | ext_ram_write | romld_write | bdi_img_wr;
+	assign ram_write = int_ram_write | ext_ram_write | romld_write | bdi_img_wr;
 
 	// ---------------------------------------------------------------
 	// CPU/video SDRAM arbiter, after zx-sizif-512's ram_arbiter
@@ -2589,8 +2496,7 @@ module ep4spectrum (
 	// esxdos_downloaded gates the DivMMC ROM because before the boot
 	// copy has run there is nothing in SDRAM to fetch.
 	wire cpu_needs_sdram = ram_enable |
-		(rom_enable & divmmc_maps & esxdos_downloaded[1]) |
-		(rom_enable & (rom_from_sd | trdos_active));
+		rom_enable;
 	// The loader's port write is served by the same arbiter as a memory
 	// cycle - it is a write to SDRAM like any other, and the CPU is held
 	// on WAIT until it is granted, exactly as it would be for a store.
@@ -2649,14 +2555,14 @@ module ep4spectrum (
 			prev_vid_step <= cur_vid_step;
 			prev_vid_gen  <= cur_vid_gen;
 			cur_own       <= next_own;
-			// Hold the address for the whole cycle. sdram_ep4ce.v opens
+			// Hold the address for the whole cycle. sdram_tn20k.v opens
 			// the row at the start and selects the column three clk56
 			// later, so an address that moves underneath it splits one
 			// transaction across two different locations.
 			if (next_own == OWN_CPU) begin
 				cpu_addr_held <= cpu_addr;
 				// The control signals are held for the whole cycle for
-				// the same reason as the address: sdram_ep4ce.v opens
+				// the same reason as the address: sdram_tn20k.v opens
 				// the row at q==0 but issues the read or write at
 				// q==3, from whatever oe/we say at that moment. Live
 				// signals that change in between turn one transaction
@@ -2674,7 +2580,7 @@ module ep4spectrum (
 		end
 
 		// Two clocks after the boundary the finished cycle's byte has
-		// been registered inside sdram_ep4ce.v and is stable on
+		// been registered inside sdram_tn20k.v and is stable on
 		// sdram_do. This is the same instant the previous fixed-slot
 		// design captured at, just reached by counting from the cycle
 		// boundary instead of from a cpu_cycle edge.
@@ -2724,16 +2630,12 @@ module ep4spectrum (
 	assign cpu_di =
 		// System RAM
 		(ram_enable == 1'b1) ? mem_do :
-		// DIVMMC memory mapped into ROM area
-		((rom_enable == 1'b1) && (divmmc_maps == 1'b1) && (esxdos_downloaded[1] == 1'b1)) ? mem_do :
-		// a machine ROM loaded from the card lives in SDRAM too
-		((rom_enable == 1'b1) && ((rom_from_sd == 1'b1) || (trdos_active == 1'b1))) ? mem_do :
+		// and whatever is in the ROM area, DivMMC's memory included
+		(rom_enable == 1'b1) ? mem_do :
 		// the loader's status, so software can tell a missing file from
 		// a loaded one before it switches machine
 		(romld_read == 1'b1) ? mem_do :
 		(romld_ctl_enable == 1'b1) ? {4'b0000, rom_slot_filled} :
-		// Internal ROM
-		(rom_enable == 1'b1) ? rom_do :
 		// IO ports
 		(ula_enable == 1'b1) ? ula_do :
 		// Only 0xFFFD reads back. The AY drives the bus when BC1 is
@@ -2762,6 +2664,7 @@ module ep4spectrum (
 		// Pentagon uses the Z-Controller. That is exactly how the fault
 		// presented: .browse working on Pentagon and on nothing else.
 		(divmmc_enable == 1'b1) ? divmmc_do :
+		(gs_enable == 1'b1) ? gs_do :
 		// map kempston joystick port - no joystick hardware on this board, idle
 		(kempston_enable == 1'b1) ? 8'b00000000 :
 		// The floating bus on port 0xFF. A read of an unattached port
@@ -2800,7 +2703,7 @@ module ep4spectrum (
 		// when active - unlike stock 48K hardware, the trap logic in
 		// divmmc.v works from the raw address bus regardless of ROM content.
 		// Gated on esxdos_downloaded so this can't page into SDRAM before
-		// the ESXDOS ROM copy (see boot_copy_* above) has actually finished.
+		// the ESXDOS ROM is actually there.
 		assign rom_addr =
 			// The loader's write goes FIRST, ahead of the DivMMC mapping.
 			//
@@ -2844,7 +2747,7 @@ module ep4spectrum (
 				 (romld_slot == 2'd2) ? {4'd2, romld_cnt[15:0]} :
 				                        {5'd0, romld_cnt[14:0]}) :
 			((esxdos_downloaded[1] == 1'b1) && (divmmc_maps == 1'b1)) ? {2'b11, divmmc_addr[17:0]} :
-			// Otherwise access the internal ROM
+			// Otherwise the 48K's, on the last line, or
 			// a loaded 128K or Pentagon image, 32K via page_rom_sel
 			// One 64K image, four banks, addressed the way the real
 			// Pentagon ROM this came from is: two lines, and the second
@@ -2877,7 +2780,7 @@ module ep4spectrum (
 				 (machine == MACHINE_S3) ?
 					{4'd2, plus3_page[1], page_rom_sel, cpu_a[13:0]} :
 					{4'd1, ~trdos_active, page_rom_sel, cpu_a[13:0]}) :
-			{6'b000000, cpu_a[13:0]};
+			{6'b000010, cpu_a[13:0]};
 	end
 	endgenerate
 
@@ -2903,7 +2806,7 @@ module ep4spectrum (
 	// Proteus loads goes to its RAM disk, not through here.
 	// The four drives live above the old two megabytes, a megabyte apart.
 	//
-	// The chip is 8MB - sdram_ep4ce.v decodes addr[22:0], four banks of
+	// The chip is 8MB - sdram_tn20k.v decodes addr[22:0], four banks of
 	// 4096 rows by 256 columns of 16 bits - and we were using a quarter
 	// of it. Squeezing drives into what was left below DivMMC gave one
 	// full disk and 16K of change; there was no room for C and D at any
@@ -2964,7 +2867,6 @@ module ep4spectrum (
 	// RAM banks is mapped at 0xC000-0xFFFF (see ram_page above) - software
 	// that OUTs to 0x7FFD can bank-switch RAM even without the paged 128K
 	// ROM. page_rom_sel has no effect in the 48K rom_48k address generate.
-	// Shown live on the 7-segment display below.
 	reg     preg_disable;
 	reg     prom_sel;
 	reg     pshadow_scr;
@@ -3062,260 +2964,78 @@ module ep4spectrum (
 		(ext1024 == 1'b1) ? {pram_hi, pram_sel} :
 		                    {3'b000, pram_sel};
 
-	// 7-segment "digital tube" - digit 1 normally shows page_ram_sel (0-7).
-	// Polarity is a guess (common-anode: segment/digit driven low = lit) -
-	// not yet confirmed on hardware. If the digit stays blank or shows
-	// inverted, flip these two constants.
-	localparam SEG_ACTIVE_LOW = 1'b1;
-	// confirmed correct: a single clean digit displayed before this was
-	// (wrongly) flipped based on an LED polarity analogy that didn't apply
-	// here - digit-select is active-low, independent of the LED drivers
-	localparam DIG_ACTIVE_LOW = 1'b1;
-
-	// slow, visually-persistent round-robin scan across the 4 digits
-	reg [11:0] digit_scan_cnt;
-	reg [1:0]  digit_scan;
-	always @(posedge clock) begin
-		digit_scan_cnt <= digit_scan_cnt + 12'd1;
-		if (digit_scan_cnt == 12'd0)
-			digit_scan <= digit_scan + 2'd1;
-	end
-
-	// "3.5" for the CPU clock on the two left digits, then a blank, then
-	// the upper RAM page on the right. While the interrupt trim is
-	// non-zero it takes over the right-hand pair.
-	// Page number in decimal, so it reads the way software counts banks.
-	// Pentagon 1024 goes to 63, hence two digits; the tens digit is
-	// blanked below 10 so a 128K machine still shows a single figure.
-	reg [3:0] pg_tens;
-	reg [3:0] pg_units;
-	always @* begin
-		if (page_ram_sel >= 6'd60) begin
-			pg_tens = 4'd6; pg_units = page_ram_sel - 6'd60;
-		end else if (page_ram_sel >= 6'd50) begin
-			pg_tens = 4'd5; pg_units = page_ram_sel - 6'd50;
-		end else if (page_ram_sel >= 6'd40) begin
-			pg_tens = 4'd4; pg_units = page_ram_sel - 6'd40;
-		end else if (page_ram_sel >= 6'd30) begin
-			pg_tens = 4'd3; pg_units = page_ram_sel - 6'd30;
-		end else if (page_ram_sel >= 6'd20) begin
-			pg_tens = 4'd2; pg_units = page_ram_sel - 6'd20;
-		end else if (page_ram_sel >= 6'd10) begin
-			pg_tens = 4'd1; pg_units = page_ram_sel - 6'd10;
-		end else begin
-			pg_tens = 4'd0; pg_units = page_ram_sel[3:0];
-		end
-	end
-
-	// The display carries whichever trim was touched last, named by a
-	// letter so there is no doubt which one is on it:
-	//
-	//   A0nn  interrupt position, F1 and F2, a pixel a press
-	//   d0nn  interrupt line, F3 and F4, a sixteenth of a line a press
-	//   C0nn  contention window, KEY2 and KEY3, a T-state a press
-	//
-	// It used to pick by a fixed priority, with the contention window
-	// first. Set that one with the board buttons and the display stayed
-	// on it, so pressing F3 or F4 changed a number that was not being
-	// shown - which on the board looked exactly like the keys being
-	// dead. That is the fifth instrument in this project to report
-	// something other than what it was being asked about.
-	//
-	// With every trim at zero it goes back to "3.5" and the page.
-	// Also shown once the contention model is moved off its default, so
-	// which variant is running can be read off the board.
-	//   E0nn  IO contention window, keypad - and +, a T-state a press
-	wire any_trim = (cont_adj != 5'd0) || (cont_model != 2'd1)
-	                ;
-
-
-	// The left pair carries the CPU speed: 3.5, 7.0, 14, 28. The two
-	// slower ones take a decimal point after the first digit, which is
-	// also where "3.5" came from before there was anything to choose.
-	wire [3:0] spd_hi = (cpu_speed == 2'd0) ? 4'd3 :
-	                    (cpu_speed == 2'd1) ? 4'd7 :
-	                    (cpu_speed == 2'd2) ? 4'd1 : 4'd2;
-	wire [3:0] spd_lo = (cpu_speed == 2'd0) ? 4'd5 :
-	                    (cpu_speed == 2'd1) ? 4'd0 :
-	                    (cpu_speed == 2'd2) ? 4'd4 : 4'd8;
-	// Only the contention model and window are left on keys. The raster
-	// trims are gone: their values are in video.v's tables, and a knob
-	// that is not needed is a knob that can be nudged. With nothing
-	// trimmed the display stays on the speed and the page, so power-up
-	// looks like power-up.
-	// The freeze reading wins the display when there is one: Fabc, where
-	// a is the SDRAM arbiter's wait, b DivMMC's SPI wait and c the
-	// Z-controller's. F000 means nothing was holding the CPU, which
-	// leaves the clock. No F at all means the CPU never stopped - it is
-	// going round a loop, and every wait-related theory is wrong.
-	wire [3:0] nibble = any_trim ?
-	                    ((digit_scan == 2'd3) ? 4'hc :  // C, contention window
-	                     (digit_scan == 2'd2) ? {2'b00, cont_model} :
-	                     (digit_scan == 2'd1) ? {3'b000, cont_adj[4]} :
-	                                            cont_adj[3:0]) :
-	                    (digit_scan == 2'd3) ? spd_hi :
-	                    (digit_scan == 2'd2) ? spd_lo :
-	                    (digit_scan == 2'd1) ? pg_tens :
-	                                           pg_units;
-
-	wire digit_blank = any_trim ? 1'b0 :
-	                   ((digit_scan == 2'd1) && (page_ram_sel < 6'd10));
-	// decimal point after the 3, and on the page digit while DivMMC is
-	// paged in
-	// Point after the first digit only where the speed has a fraction -
-	// "3.5" and "7.0" - not on "14" or "28".
-	wire digit_dp    = ((digit_scan == 2'd3) &&
-	                    (any_trim || (cpu_speed == 2'd0) || (cpu_speed == 2'd1))) ||
-	                   (divmmc_paged_in && (digit_scan == 2'd0));
-
-	reg [6:0] seg_gfedcba;
-	always @* begin
-		// classic hex-to-7seg table, bit order {g,f,e,d,c,b,a}
-		case (nibble)
-			4'h0: seg_gfedcba = 7'h3F;
-			4'h1: seg_gfedcba = 7'h06;
-			4'h2: seg_gfedcba = 7'h5B;
-			4'h3: seg_gfedcba = 7'h4F;
-			4'h4: seg_gfedcba = 7'h66;
-			4'h5: seg_gfedcba = 7'h6D;
-			4'h6: seg_gfedcba = 7'h7D;
-			4'h7: seg_gfedcba = 7'h07;
-			4'h8: seg_gfedcba = 7'h7F;
-			4'h9: seg_gfedcba = 7'h6F;
-			4'ha: seg_gfedcba = 7'h77;
-			4'hb: seg_gfedcba = 7'h7C;
-			4'hc: seg_gfedcba = 7'h39;
-			4'hd: seg_gfedcba = 7'h5E;
-			4'he: seg_gfedcba = 7'h79;
-			4'hf: seg_gfedcba = 7'h71;
-		endcase
-	end
-	// REVERTED: a b/f segment swap was added here on the theory that the
-	// board wired those two segments crossed ("3" appearing as a mirrored
-	// "6"). It made every digit unreadable, so the wiring is in fact
-	// standard - the original odd-looking digit was a persistence blur
-	// from the display showing a rapidly-changing value (the PC), not a
-	// wiring fault. Straight mapping.
-	wire [6:0] seg_out = digit_blank ? 7'b0000000 : seg_gfedcba;
-	assign SEG[6:0] = SEG_ACTIVE_LOW ? ~seg_out : seg_out;
-	assign SEG[7] = SEG_ACTIVE_LOW ? ~digit_dp : digit_dp;
-
-	wire [3:0] dig_onehot = 4'b0001 << digit_scan; // digit0 is the rightmost
-	assign DIG = DIG_ACTIVE_LOW ? ~dig_onehot : dig_onehot;
-
-
-	// Connect ULA to video output. This board has a single pin per colour
-	// channel, so the ULA's 4-bit levels cannot be output directly - but
-	// the BRIGHT attribute can still be reproduced by switching the pin
-	// on and off within each pixel and letting the monitor average it.
-	//
-	// video.v builds each channel as {colour, {3{bright & colour}}}, so
-	// bit 3 says whether the colour is present at all and bit 0 says
-	// whether it is bright. One PWM period is exactly one pixel: the
-	// pixel clock is 7MHz and this counter runs on the 56MHz clock, so
-	// eight steps fit per pixel. Bright colours stay on for all eight,
-	// normal ones for six - about the 3/4 ratio between the two levels
-	// on a real Spectrum.
-
-	// The doubled output, made from the finished 15kHz stream rather
-	// than by running the machine's counters faster. Scroll Lock picks
-	// which one reaches the pins.
-	wire [3:0] sd_r, sd_g, sd_b;
-	wire       sd_hs_n, sd_vs_n, sd_osd;
-	// On clock, not clk56.
-	//
-	// The doubler plays one output pixel per CLK while one input pixel
-	// arrives per CE_IN, so CLK has to be exactly twice the input pixel
-	// rate for the line to come out at twice the rate and no other.
-	// CE_IN is CLKEN_VID: 14MHz, one clock wide, and generated in the
-	// clock (28MHz) domain. Hung on clk56 it is seen for two clocks
-	// running, every pixel is written twice, and a line measures 1792
-	// against a ten-bit line_len that keeps 768 of it. The output then
-	// carries no horizontal sync at all - a bench driving the doubler at
-	// 28MHz measures 31.25kHz and 59 pulses, the board's own wiring
-	// measures zero - which is why six builds spent on the shape of the
-	// sync found nothing wrong with it.
-	scandoubler sd (
-		.CLK(clock),
-		.CE_IN(vid_clken),
-		.nRESET(reset_n),
-		.R_IN(vid_r_out),
-		.G_IN(vid_g_out),
-		.B_IN(vid_b_out),
-		.HS_IN_n(vid_hsync_n),
-		.VS_IN_n(vid_vsync_n),
-		.OSD_IN(vid_osd_active),
-		.R_OUT(sd_r),
-		.G_OUT(sd_g),
-		.B_OUT(sd_b),
-		.HS_OUT_n(sd_hs_n),
-		.VS_OUT_n(sd_vs_n),
-		.OSD_OUT(sd_osd)
+	// Picture out: the finished raster into the framebuffer, and HDMI or
+	// the LCD out of it.
+	wire [16:0] fb_raddr;
+	wire [3:0]  fb_rdata;
+	wire        fb_row4;
+	framebuffer fb (
+		.clk(clock),
+		.ce(vid_clken),
+		.hcnt(vid_hcnt),
+		.vcnt(vid_vcnt),
+		.hlast(vid_hlast),
+		.vlast(vid_vlast),
+		.pentagon(machine == MACHINE_PENT),
+		.osd(vid_osd_active),
+		.r(vid_r_out),
+		.g(vid_g_out),
+		.b(vid_b_out),
+		.row4(fb_row4),
+		.rclk(clk_pix),
+		.raddr(fb_raddr),
+		.rdata(fb_rdata)
 	);
-
-	wire [3:0] out_r = vga_applied ? sd_r : vid_r_out;
-	wire [3:0] out_g = vga_applied ? sd_g : vid_g_out;
-	wire [3:0] out_b = vga_applied ? sd_b : vid_b_out;
-	assign zx_red = out_r[3];
-	assign zx_green = out_g[3];
-	assign zx_blue = out_b[3];
-
-	wire vid_osd_active;
-	reg [2:0] pwm_cnt = 3'd0;
-	always @(posedge clk56) pwm_cnt <= pwm_cnt + 3'd1;
-	// One PWM period must be one pixel, in both modes.
-	//
-	// At 15kHz a pixel is 142.9ns - eight steps of this counter - and six
-	// of them lit give the normal level. In the doubled mode the output
-	// line is 896 clocks of clock carrying the same 448 pixels, so a
-	// pixel is 71.4ns: FOUR steps. The eight-step period then spans two
-	// pixels and lights one while dimming its neighbour, which is a
-	// picture striped every other pixel.
-	//
-	// So the doubled mode takes its period from the bottom two bits -
-	// four steps, three lit, the same 3/4 - while 15kHz keeps the whole
-	// counter and stays bit for bit what it was. The counter itself is
-	// left free-running: a period that divides the pixel evenly delivers
-	// the same three lit steps to every pixel whatever its phase.
-	wire pwm_dim = vga_applied ? (pwm_cnt[1:0] < 2'd3)    // 3/4
-	                           : (pwm_cnt      < 3'd6);   // 6/8
-
-	assign VGA_R = zx_red   & (out_r[0] | pwm_dim);
-	// The on-screen line gets a duty of its own. Dropping BRIGHT already
-	// takes it to the normal level, but a Spectrum's normal green is
-	// bright in its own right; three steps of eight is a green that reads
-	// as dark against a bordered screen without going muddy.
-	// 3/8 is not among the four levels the doubled mode has, so it takes
-	// the nearest, 2/4.
-	wire pwm_osd = vga_applied ? (pwm_cnt[1:0] < 2'd2)
-	                           : (pwm_cnt      < 3'd3);
-	// The on-screen line comes back out of the line buffer in the doubled
-	// mode. Taking it straight from video.v there put a sideways shadow on
-	// the text: the flag was in the undoubled timebase while the letters
-	// it was meant to mask had been through the buffer.
-	wire osd_now = vga_applied ? sd_osd : vid_osd_active;
-	assign VGA_G = osd_now ? pwm_osd
-	                              : (zx_green & (out_g[0] | pwm_dim));
-	assign VGA_B = zx_blue  & (out_b[0] | pwm_dim);
-	// Composite at 15kHz, separate at 31kHz - because those are the two
-	// conventions, and mixing them is what made the picture twitch.
-	//
-	// 15kHz: video.v's own combined sync (H^V, inverted) on VGA_HS with
-	// VGA_VS held high. Unchanged, and it must stay unchanged.
-	//
-	// 31kHz: plain hsync on VGA_HS and the vertical pulse on VGA_VS. It
-	// used to be the composite here as well while VGA_VS also carried the
-	// vertical pulse, which is a shape no standard describes: a monitor
-	// locking on the two pins separately then sees every horizontal edge
-	// inverted for the eight output lines the vertical pulse lasts, once
-	// per frame. sd_hs_n is the input's own hsync replayed at twice the
-	// rate, so its polarity never changes and there is nothing to jump.
-	assign VGA_HS = vga_applied ? sd_hs_n : vid_hcsync_n;
-	assign VGA_VS = vga_applied ? sd_vs_n : 1'b1;
-
+`ifdef LCD
+	assign LCD_BL = 1'b1;
+	lcd_out lcd (
+		.clk(clk_pix),
+		.resetn(hdmi_locked),
+		.zoom(genlock),
+		.row4(fb_row4),
+		.fb_addr(fb_raddr),
+		.fb_data(fb_rdata),
+		.lcd_clk(LCD_CLK),
+		.lcd_hs(LCD_HS),
+		.lcd_vs(LCD_VS),
+		.lcd_de(LCD_DE),
+		.lcd_r(LCD_R),
+		.lcd_g(LCD_G),
+		.lcd_b(LCD_B)
+	);
+`else
+	wire        snd_req;
+	wire [15:0] snd_l, snd_r;
+	hdmi_sampler snd_hdmi (
+		.clk(clock),
+		.resetn(pll_locked),
+		.mono(mono_sum),
+		.gs_l(gs_l),
+		.gs_r(gs_r),
+		.req(snd_req),
+		.pcm_l(snd_l),
+		.pcm_r(snd_r)
+	);
+	hdmi_out hdmi (
+		.clk_pix(clk_pix),
+		.clk_ser(clk_ser),
+		.resetn(hdmi_locked),
+		.genlock(genlock),
+		.row4(fb_row4),
+		.fb_addr(fb_raddr),
+		.fb_data(fb_rdata),
+		.snd_req(snd_req),
+		.snd_l(snd_l),
+		.snd_r(snd_r),
+		.tmds_clk_p(tmds_clk_p),
+		.tmds_clk_n(tmds_clk_n),
+		.tmds_d_p(tmds_d_p),
+		.tmds_d_n(tmds_d_n)
+	);
+`endif
 
 	// share SDRAM between CPU and Video. This must stay combinational (not
-	// clocked): sdram_ep4ce.v's internal ACTIVE->CAS state machine runs on
+	// clocked): sdram_tn20k.v's internal ACTIVE->CAS state machine runs on
 	// clk56 with only a 3-cycle RAS-to-CAS latency, and registering this mux
 	// on posedge clock adds up to a full clock-cycle of extra latency
 	// between cpu_cycle changing and sdram_we/addr/di reflecting it --
@@ -3323,21 +3043,22 @@ module ep4spectrum (
 	// phases of one transaction onto two different requesters, silently
 	// corrupting the target address.
 	always @* begin
-		if (boot_copy_wr == 1'b1) begin
-			// one-time ESXDOS ROM seeding, see boot_copy_* above. The CPU
-			// is held in reset for all of this, so it's safe to just
+		if (sdram_skip == 1'b1) begin
+			// The cycle of a dropped slot. Whoever owned the last one
+			// still does as far as cur_own is concerned, and must not
+			// get its access a second time.
+			sdram_oe = 1'b0;
+			sdram_we = 1'b0;
+			sdram_di = 8'b00000000;
+			sdram_addr = {6'b000000, vid_addr_held};
+		end else if (from_wr == 1'b1) begin
+			// a ROM byte from the flash, to {3'b001, rom_addr}. The CPU is
+			// held in reset for all of this, so it's safe to just
 			// override the normal cpu/video arbitration outright.
 			sdram_oe = 1'b0;
 			sdram_we = 1'b1;
-			sdram_di = boot_copy_rom_do;
-			// pass 0 (boot_copy_addr[13]=0): fixed ROM location, same
-			// address layout as rom_addr's DivMMC {1'b1, divmmc_addr}
-			// mapping with conmem=1 or mapram=0: {6'b000000, addr[12:0]}.
-			// pass 1: the mapram location (conmem=0, mapram=1):
-			// {6'b010011, addr[12:0]} - see boot_copy_addr comment above
-			sdram_addr = boot_copy_addr[13] ?
-				{4'b0000, 3'b111, 5'b10011, boot_copy_addr[12:0]} :
-				{4'b0000, 3'b111, 5'b00000, boot_copy_addr[12:0]};
+			sdram_di = from_dout_h;
+			sdram_addr = {5'b00001, from_addr_h};
 		end else if (boot_zero_wr == 1'b1) begin
 			// zeroing the DivMMC sram pages: {2'b11, 2'b01, page, offset}
 			sdram_oe = 1'b0;
@@ -3350,7 +3071,7 @@ module ep4spectrum (
 			sdram_we = cpu_we_held;
 			sdram_di = cpu_di_held;
 			// The held address, not the live one: the CPU may move on
-			// mid-cycle, and sdram_ep4ce.v needs one address for the
+			// mid-cycle, and sdram_tn20k.v needs one address for the
 			// whole RAS-to-CAS sequence.
 			sdram_addr = {2'b00, cpu_addr_held};
 		end else if (cur_own == OWN_VID) begin
@@ -3360,7 +3081,7 @@ module ep4spectrum (
 			sdram_addr = {6'b000000, vid_addr_held};
 		end else begin
 			// nobody asked for this cycle - leave it idle so
-			// sdram_ep4ce.v can slot a refresh into it
+			// sdram_tn20k.v can slot a refresh into it
 			sdram_oe = 1'b0;
 			sdram_we = 1'b0;
 			sdram_di = 8'b00000000;

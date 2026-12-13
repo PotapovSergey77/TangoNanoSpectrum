@@ -32,7 +32,7 @@ module vol_table (
 	reg     [9:0]   ROM [0:4095];
 
 	initial begin
-		$readmemh("vol_table.hex", ROM);
+		$readmemh("source/YM2149/vol_table.hex", ROM);
 	end
 
 	always @(posedge CLK) begin

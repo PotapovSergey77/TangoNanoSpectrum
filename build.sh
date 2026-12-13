@@ -1,68 +1,75 @@
 #!/bin/sh
-# Build and program the board, refusing to program a build that did not
-# close timing.
+# Build for the Tang Nano 20K with the open toolchain, and load it.
 #
-# The 112MHz SDRAM attempt was programmed with a setup slack of -1.85ns
-# because the checks here only looked at the map/fit/asm exit codes.
-# Quartus reports a timing failure as a critical warning and still exits
-# 0, so the board got a build that could not work - it came up showing
-# the no-ROM pattern. Timing now blocks programming the same way a
-# compile error does.
+#   ./build.sh            build and check timing, nothing more
+#   ./build.sh --load     then load into the FPGA; gone at power-off
+#   ./build.sh --flash    then write the board's flash
+#   ./build.sh --lcd [--load|--flash]   the same for the 4.3" panel on the
+#                         LCD connector instead of HDMI. Never with both
+#                         cables in: they share pins.
+#   ./build.sh --roms     no build: the ROMs into the flash, at $100000,
+#                         where no bitstream reaches. Once.
 #
-#   ./build.sh          build, check timing, program
-#   ./build.sh --no-pgm build and check only
+# A build that misses timing is never loaded.
+#
+# OSS_CAD_SUITE says where the tools are.
 set -e
-
-export PATH=/c/altera/13.1/quartus/bin64:$PATH
 cd "$(dirname "$0")"
-
-quartus_map spectrum > /dev/null 2>&1 || { echo "ANALYSIS FAILED"; exit 1; }
-quartus_fit spectrum > /dev/null 2>&1 || { echo "FIT FAILED";      exit 1; }
-quartus_asm spectrum > /dev/null 2>&1 || { echo "ASSEMBLE FAILED"; exit 1; }
-
-sta=$(quartus_sta spectrum 2>&1)
-echo "$sta" | grep -E "Worst-case (setup|hold) slack" | sed 's/^ *//'
-
-if echo "$sta" | grep -q "Timing requirements not met"; then
-	echo "TIMING NOT MET - not programming."
-	echo "$sta" | grep -A 12 "Report Timing.*setup" | head -20
-	exit 2
+OSS=${OSS_CAD_SUITE:-/c/Users/dev/tools/oss-cad-suite}
+export PATH="$OSS/bin:$OSS/lib:$PATH"
+SEED=${SEED:-1}
+OUT=hdmi; DEF=
+if [ "$1" = --lcd ]; then OUT=lcd; DEF=-DLCD; shift; fi
+case "$1" in ''|--load|--flash|--roms) ;; *) echo "usage: $0 [--lcd] [--load|--flash] | --roms"; exit 1;; esac
+mkdir -p build
+if [ "$1" = --roms ]; then
+	python tools/romimage.py build/roms.bin
+	exec openFPGALoader -b tangnano20k -f --verify -o 0x100000 build/roms.bin
 fi
 
+src=$(echo source/*.v source/T80/*.v source/YM2149/*.v)
+yosys -q -l build/yosys.log -p "
+	read_verilog -sv $DEF -Isource $src
+	synth_gowin -family gw2a -top tn20k_spectrum -json build/tn20k.json
+	tee -o build/stat.txt stat" > /dev/null 2>&1 ||
+	{ echo "SYNTHESIS FAILED"; grep -E "ERROR" build/yosys.log; exit 1; }
 
-# The pair that gets kept: dated, and stamped with the commit it was
-# built from, so a board in hand can always be traced back to a tree.
-# Quartus names its own output after the revision, which says nothing
-# about when or from what.
-stamp=$(date +%Y%m%d)
+cat tn20k.cst tn20k_$OUT.cst > build/pins.cst
+
+# tn20k.py gives each clock its own frequency. Without it everything is
+# held to one figure, and one that suits the slowest hides the fastest.
+nextpnr-himbaechel --json build/tn20k.json --write build/tn20k_pnr.json \
+	--device GW2AR-LV18QN88C8/I7 --vopt family=GW2A-18C \
+	--vopt cst=build/pins.cst --pre-pack tn20k.py --seed "$SEED" \
+	--timing-allow-fail --detailed-timing-report --report build/report.json > build/nextpnr.log 2>&1 ||
+	{ echo "PLACE AND ROUTE FAILED"; grep -E "ERROR" build/nextpnr.log; exit 1; }
+
+gowin_pack -d GW2A-18C --mspi_as_gpio -o build/tn20k.fs build/tn20k_pnr.json > build/pack.log 2>&1 ||
+	{ echo "PACK FAILED"; tail -5 build/pack.log; exit 1; }
+
+python - <<'P' || { echo "TIMING NOT MET - not loading."; exit 2; }
+import json, sys
+r = json.load(open("build/report.json"))
+bad = False
+for n, f in r["fmax"].items():
+    ok = f["achieved"] >= f["constraint"]
+    bad |= not ok
+    print(f"  {n:20s} {f['achieved']:7.1f} MHz, needs {f['constraint']:6.1f}  {'' if ok else 'FAILED'}")
+for n, u in r["utilization"].items():
+    if n in ("LUT4", "DFF", "BSRAM", "rPLL") and u["available"]:
+        print(f"  {n:20s} {u['used']} of {u['available']}")
+sys.exit(bad)
+P
+
+# Dated and stamped with the commit, so a board in hand can be traced
+# back to a tree.
 hash=$(git rev-parse --short=4 HEAD 2>/dev/null || echo 0000)
-# A build from a modified tree is not the commit it names, so say so.
-# Without this the pair carries the hash of the last commit while its
-# contents are something else entirely - the one thing the naming exists
-# to prevent.
-git diff --quiet HEAD 2>/dev/null || hash="$hash-dirty"
-name="release/$stamp-$hash"
+[ -z "$(git status --porcelain -- source tn20k*.cst tn20k.py build.sh 2>/dev/null)" ] || hash="$hash-dirty"
+name="release/tn20k-$OUT-$(date +%Y%m%d)-$hash.fs"
+cp build/tn20k.fs "$name"
+echo "release: $name"
 
-cp release/spectrum.sof "$name.sof"
-# EPCS16 is what this board carries - see the device line in the .cdf
-# Quartus writes for it.
-quartus_cpf -c -d EPCS16 release/spectrum.sof "$name.pof" > /dev/null 2>&1 ||
-	{ echo "POF CONVERSION FAILED"; exit 3; }
-echo "release: $(basename "$name").sof + .pof"
-
-# What the build cost, read out before the reports are swept away.
-grep -hE "Total logic elements|Total memory bits" release/spectrum.fit.rpt |
-	head -2 |
-	awk -F';' '{ gsub(/^ +| +$/,"",$2); gsub(/^ +| +$/,"",$3); print $2 ": " $3 }'
-
-# release/ holds the finished pairs and nothing else. Quartus fills it
-# with reports, summaries and its own revision-named .sof on every run;
-# all of that is regenerated by the next build and none of it belongs in
-# a folder whose point is "these are the images that were released".
-find release -maxdepth 1 -type f \
-	! -name '20??????-*.sof' ! -name '20??????-*.pof' -delete
-
-[ "$1" = "--no-pgm" ] && { echo "timing met, not programming"; exit 0; }
-
-quartus_pgm -c USB-Blaster -m JTAG -o "p;$name.sof" 2>&1 |
-	grep -E "successful|Error"
+case "$1" in
+	--load)  openFPGALoader -b tangnano20k "$name" ;;
+	--flash) openFPGALoader -b tangnano20k -f "$name" ;;
+esac

@@ -11,6 +11,8 @@
 #                         want of a keyboard: see source/btn_keys.v
 #   ./build.sh --roms     no build: the ROMs into the flash, at $100000,
 #                         where no bitstream reaches. Once.
+#   ./build.sh --midi FILE.sf2          no build: the instruments for MIDI out
+#                         of a SoundFont into the flash, at $150000. Once.
 #
 # A build that misses timing is never loaded.
 #
@@ -23,11 +25,16 @@ SEED=${SEED:-1}
 OUT=hdmi; DEF=; KEYS=
 if [ "$1" = --lcd ]; then OUT=lcd; DEF=-DLCD; shift; fi
 if [ "$1" = --keys ]; then KEYS=-keys; DEF="$DEF -DBTN_KEYS"; shift; fi
-case "$1" in ''|--load|--flash|--roms) ;; *) echo "usage: $0 [--lcd] [--keys] [--load|--flash] | --roms"; exit 1;; esac
+case "$1" in ''|--load|--flash|--roms|--midi) ;; *) echo "usage: $0 [--lcd] [--keys] [--load|--flash] | --roms | --midi FILE.sf2"; exit 1;; esac
 mkdir -p build release
 if [ "$1" = --roms ]; then
 	python tools/romimage.py build/roms.bin
 	exec openFPGALoader -b tangnano20k -f --verify -o 0x100000 build/roms.bin
+fi
+
+if [ "$1" = --midi ]; then
+	python tools/midibank.py "$2" build/midibank.bin
+	exec openFPGALoader -b tangnano20k -f --verify -o 0x150000 build/midibank.bin
 fi
 
 # Two at once would mix their files, and an LCD build could come out with
@@ -36,10 +43,18 @@ mkdir build/busy 2>/dev/null || { echo "Another build is running. If none is, re
 trap 'rmdir build/busy' EXIT
 trap 'exit 1' INT TERM
 
-src=$(echo source/*.v source/T80/*.v source/YM2149/*.v)
+# -nowidelut: the wide multiplexers save delay this clock does not need and
+# cost a sixth of the logic. For the same reason the mapping into LUTs is
+# done here and not by synth_gowin: -a is for area, and it can have it.
+src=$(echo source/*.v source/T80/*.v source/YM2149/*.v source/midi/*.v)
 yosys -q -l build/yosys.log -p "
+	read_verilog -sv -defer $(echo source/jt12/*.v)
 	read_verilog -sv $DEF -Isource $src
-	synth_gowin -family gw2a -top tn20k_spectrum -json build/tn20k.json
+	synth_gowin -family gw2a -nowidelut -top tn20k_spectrum -run begin:map_luts
+	read_verilog -icells -lib -specify -DTIMING=1 +/abc9_model.v
+	abc9 -maxlut 4 -W 500 -script +&scorr;&sweep;&dc2;&dch,-f;&if,-a,-K,4;&mfs;&ps,-l
+	clean
+	synth_gowin -family gw2a -nowidelut -top tn20k_spectrum -run map_cells: -json build/tn20k.json
 	tee -o build/stat.txt stat" > /dev/null 2>&1 ||
 	{ echo "SYNTHESIS FAILED"; grep -E "ERROR" build/yosys.log; exit 1; }
 

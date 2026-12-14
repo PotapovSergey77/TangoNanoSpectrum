@@ -88,11 +88,14 @@ module tn20k_spectrum #(
 	output          SD_MOSI,
 	input           SD_MISO,
 
+	// MIDI out: what the 128K sends through its AY, idle high
+	output          MIDI_TX,
+
 	// The configuration flash, read once for General Sound's ROM
 	output          FLASH_CS,
 	output          FLASH_SCK,
-	output          FLASH_SI,
-	input           FLASH_SO,
+	inout           FLASH_SI,
+	inout           FLASH_SO,
 	output          FLASH_WP,
 	output          FLASH_HOLD
 );
@@ -856,21 +859,28 @@ module tn20k_spectrum #(
 		if (reset_n == 1'b0)       led_cnt <= 28'd0;
 		else if (led_off == 1'b0)  led_cnt <= led_cnt + 28'd1;
 	reg        genlock = 1'b0;   // Scroll Lock, see below
-	wire       zc_act;
-	// Whoever is actually driving the card, not always DivMMC - on a
-	// machine running a ROM out of the slots that is the Z-Controller.
-	//
-	// And for the Z-Controller it follows any access to its PORTS, not
-	// /CS. Selecting the card is several steps into a conversation, so a
-	// lamp driven from /CS cannot tell a program that is looking and
-	// failing from one that never looked - which was the whole question.
-	// Stretched, because a couple of IO cycles is far too short to see.
-	reg [21:0] zc_act_cnt = 22'd0;
+	// The SD lamp goes by the card's own clock, whichever of the two
+	// controllers is driving it. It used to show DivMMC's /CS, too short
+	// to see, or the Z-Controller's ports and nothing of DivMMC's, and
+	// those stretched so far that a long load was not a blink but a lamp
+	// left on. Now 37ms lit and 37 dark for as long as bytes are moving,
+	// and one blink for a single one.
+	reg  [2:0]  sck_s  = 3'd0;
+	reg  [20:0] sd_cnt = 21'd0;
+	reg         sd_lamp = 1'b0;
 	always @(posedge clock) begin
-		if (zc_act == 1'b1)             zc_act_cnt <= 22'h3fffff;
-		else if (zc_act_cnt != 22'd0)   zc_act_cnt <= zc_act_cnt - 22'd1;
+		sck_s <= {sck_s[1:0], SD_SCK};
+		if (sd_cnt != 21'd0)
+			sd_cnt <= sd_cnt - 21'd1;
+		else if (sd_lamp == 1'b1) begin
+			sd_lamp <= 1'b0;
+			sd_cnt  <= 21'd1054500;
+		end else if (sck_s[2] != sck_s[1]) begin
+			sd_lamp <= 1'b1;
+			sd_cnt  <= 21'd1054500;
+		end
 	end
-	assign LED[3] = pent_from_sd ? ~(zc_act_cnt != 22'd0) : divmmc_cs;
+	assign LED[3] = ~sd_lamp;
 	assign LED[2] = divmmc_armed;
 	assign LED[1] = ~genlock;
 	assign LED[4] = ~reset_n | led_off;
@@ -1477,7 +1487,10 @@ module tn20k_spectrum #(
 		.VALID(usb_valid), .UP(usb_up), .CODE(usb_code)
 	);
 	assign USB_MISO = 1'b0;     // never an answer, see usb_keys.v
-	assign USB_IRQN = 1'b1;
+	wire midi_say;
+	// Nobody asks for it, and it is the debugger's serial line when the board
+	// is at a PC: the MIDI synthesizer's firmware can report there.
+	assign USB_IRQN = midi_say;
 	keyboard kb (
 		.CLK(clock),
 		.nRESET(pll_locked),
@@ -1623,9 +1636,11 @@ module tn20k_spectrum #(
 	wire [7:0] psg_aout;
 	// Turbo Sound: a second AY, selected by writing 1111111N to the
 	// register-select port, after sorgelig/ZX_Spectrum-128K_MIST's
-	// turbosound.sv. 0xFF picks the first chip, 0xFE the second; the
-	// value is not a valid register number either way, so it does no
-	// harm if it also reaches a chip.
+	// turbosound.sv: bit 0 says which. Not 0xFE and 0xFF alone but all of
+	// 0xFx, as on the cards that have more than the two AYs: there the
+	// other bits switch the rest, see sound_ports.v for the SAA1099's.
+	// None is a valid register number, so it does no harm if it also
+	// reaches a chip.
 	//
 	// Both the direction and the select strobe are gated per chip, not
 	// just the select strobe as the reference does: with only the
@@ -1645,7 +1660,7 @@ module tn20k_spectrum #(
 		end else begin
 			ay_sel_wr_d <= ay_sel_wr;
 			if (ay_sel_wr == 1'b1 && ay_sel_wr_d == 1'b0
-			    && cpu_do[7:1] == 7'b1111111)
+			    && cpu_do[7:4] == 4'b1111)
 				ay_select <= cpu_do[0];
 		end
 	end
@@ -1670,9 +1685,19 @@ module tn20k_spectrum #(
 		.ADDR_B(vol_addr_1),
 		.DATA_B(vol_data_1)
 	);
-	assign psg_do   = ay_select ? psg_do_1 : psg_do_0;
+	// The FM side's status instead, if asked for: ts_fm.v
+	wire       fm_stat_rd;
+	wire [7:0] fm_stat;
+	assign psg_do   = fm_stat_rd ? fm_stat : ay_select ? psg_do_1 : psg_do_0;
 	// Summed and halved so two chips playing cannot clip the mixer.
 	assign psg_aout = ({1'b0, psg_aout_0} + {1'b0, psg_aout_1}) >> 1;
+
+	// Bit 2 of port A is the 128K's serial output, MIDI to its PLAY: the
+	// ROM makes the 31250 baud itself. Either chip will do. Pulled up
+	// while the port is an input, which is also how it comes out of reset.
+	wire [7:0] psg_ioa_0, psg_ioa_1;
+	wire       psg_ioa_in_0, psg_ioa_in_1;
+	assign MIDI_TX = (psg_ioa_in_0 | psg_ioa_0[2]) & (psg_ioa_in_1 | psg_ioa_1[2]);
 
 	YM2149 psg (
 		.I_DA(cpu_do),
@@ -1688,8 +1713,8 @@ module tn20k_spectrum #(
 		.VOL_ADDR(vol_addr_0),
 		.VOL_DATA(vol_data_0),
 		.I_IOA(8'b0),
-		.O_IOA(),
-		.O_IOA_OE_L(), // port A unused (keypad and serial on Spectrum 128K)
+		.O_IOA(psg_ioa_0),
+		.O_IOA_OE_L(psg_ioa_in_0),
 		.I_IOB(8'b0),
 		.O_IOB(),
 		.O_IOB_OE_L(), // port B unused (non-existent on AY-3-8912)
@@ -1711,8 +1736,8 @@ module tn20k_spectrum #(
 		.VOL_ADDR(vol_addr_1),
 		.VOL_DATA(vol_data_1),
 		.I_IOA(8'b0),
-		.O_IOA(),
-		.O_IOA_OE_L(),
+		.O_IOA(psg_ioa_1),
+		.O_IOA_OE_L(psg_ioa_in_1),
 		.I_IOB(8'b0),
 		.O_IOB(),
 		.O_IOB_OE_L(),
@@ -1731,23 +1756,24 @@ module tn20k_spectrum #(
 	wire [18:0] gsc_addr;
 	wire [31:0] gsl_dout, gsc_dout;
 	wire [7:0]  gs_do;
-	// Five eighths of what the card gives: its four channels together would
-	// drown the AY. Here, so that HDMI and the amplifier get the same mix.
+	// 15/32 of what the card gives: its four channels together are then as
+	// loud as a chord on the AY. Here, so that HDMI and the amplifier get the same mix.
 	wire signed [14:0] gs_l_full, gs_r_full;
-	wire signed [17:0] gs_l5 = gs_l_full * 4'sd5;
-	wire signed [17:0] gs_r5 = gs_r_full * 4'sd5;
-	wire signed [14:0] gs_l  = gs_l5 >>> 3;
-	wire signed [14:0] gs_r  = gs_r5 >>> 3;
+	wire signed [18:0] gs_l15 = gs_l_full * 5'sd15;
+	wire signed [18:0] gs_r15 = gs_r_full * 5'sd15;
+	wire signed [14:0] gs_l  = gs_l15 >>> 5;
+	wire signed [14:0] gs_r  = gs_r15 >>> 5;
 	wire        gs_enable = gs_present & (~cpu_ioreq_n) & cpu_m1_n
 	                      & (cpu_a[7:4] == 4'b1011) & (cpu_a[2:0] == 3'b011);
 	assign FLASH_WP   = 1'b1;
 	assign FLASH_HOLD = 1'b1;
+	wire        fr_cs, fr_sck, fr_si, roms_done;
 	flash_rom #(.ROM_LEN(SIM ? 2048 : 196608)) roms (
 		.clk(clock),
 		.go(sdram_ready),
-		.f_cs(FLASH_CS),
-		.f_sck(FLASH_SCK),
-		.f_si(FLASH_SI),
+		.f_cs(fr_cs),
+		.f_sck(fr_sck),
+		.f_si(fr_si),
 		.f_so(FLASH_SO),
 		.m_req(gsl_req),
 		.m_addr(gsl_addr),
@@ -1759,9 +1785,39 @@ module tn20k_spectrum #(
 		.rom_ack(slot_tick),
 		.rom_addr(from_addr),
 		.rom_dout(from_dout),
-		.rom_done(),
+		.rom_done(roms_done),
 		.rom_ok(from_ok)
 	);
+	// The flash is the loader's until it has finished, and from then on the
+	// MIDI synthesizer's, which reads two bits at a time both ways.
+	wire        ms_cs, ms_sck, ms_oe_si, ms_oe_so;
+	wire [1:0]  ms_o;
+	assign FLASH_CS  = roms_done ? ms_cs  : fr_cs;
+	assign FLASH_SCK = roms_done ? ms_sck : fr_sck;
+	// One choice between a level and z to a pin: given two, one inside the
+	// other, Yosys made a plain output of it and said nothing.
+	wire        si_oe = ~roms_done | ms_oe_si;
+	wire        si_o  = roms_done ? ms_o[0] : fr_si;
+	assign FLASH_SI  = si_oe ? si_o : 1'bz;
+	assign FLASH_SO  = (roms_done && ms_oe_so) ? ms_o[1] : 1'bz;
+	wire signed [15:0] midi_l, midi_r;
+	reg  midi_reset_n = 1'b0;
+	always @(posedge clock) midi_reset_n <= reset_n & roms_done;
+	midi_synth midi (
+		.clk(clock),
+		.reset_n(midi_reset_n),
+		.rx(MIDI_TX),
+		.f_cs(ms_cs),
+		.f_sck(ms_sck),
+		.f_o(ms_o),
+		.f_oe_si(ms_oe_si),
+		.f_oe_so(ms_oe_so),
+		.f_i({FLASH_SO, FLASH_SI}),
+		.say(midi_say),
+		.left(midi_l),
+		.right(midi_r)
+	);
+
 	// The loader first and then the card, never both. Each asks by
 	// changing its line, so the two lines together are their XOR; the
 	// loader changes its own an even number of times.
@@ -1797,12 +1853,50 @@ module tn20k_spectrum #(
 	wire [7:0] beeper_aout = (ula_ear_out ? 8'd67 : 8'd0) + (ula_mic_out ? 8'd34 : 8'd0);
 	wire [8:0] mono_sum = psg_aout + beeper_aout;
 	assign PA_EN = 1'b1;
+
+	// Covox, SounDrive and the SAA1099, with General Sound in stereo.
+	wire signed [16:0] ports_l, ports_r;
+	// Turbo Sound FM's other half, in both ears like the AYs.
+	wire signed [15:0] fm_snd;
+	ts_fm fm (
+		.clk(clock),
+		.reset_n(reset_n),
+		.sel_wr(ay_sel_wr),
+		.dat_wr(psg_bdir & ~psg_bc1),
+		.din(cpu_do),
+		.stat_rd(fm_stat_rd),
+		.stat(fm_stat),
+		.snd(fm_snd)
+	);
+	sound_ports sound_io (
+		.clk(clock),
+		.reset_n(reset_n),
+		.io_wr(~cpu_ioreq_n & cpu_m1_n & ~cpu_wr_n & ~trdos_active),
+		.a(cpu_a[8:0]),
+		.din(cpu_do),
+		.ay_sel(ay_sel_wr),
+		.left(ports_l),
+		.right(ports_r)
+	);
+	// Everything at its loudest at once does not fit: it clips, not wraps.
+	function signed [14:0] sat15(input signed [17:0] x);
+		sat15 = (x >  18'sd16383) ? 15'sh3fff :
+		        (x < -18'sd16384) ? 15'sh4000 : x[14:0];
+	endfunction
+	wire signed [17:0] mix_l = gs_l + ports_l + fm_snd + (midi_l >>> 1);
+	wire signed [17:0] mix_r = gs_r + ports_r + fm_snd + (midi_r >>> 1);
+	reg  signed [14:0] stereo_l = 15'sd0, stereo_r = 15'sd0;
+	always @(posedge clock) begin
+		stereo_l <= sat15(mix_l);
+		stereo_r <= sat15(mix_r);
+	end
+
 	audio_i2s snd (
 		.clk(clock),
 		.resetn(pll_locked),
 		.mono(mono_sum),
-		.gs_l(gs_l),
-		.gs_r(gs_r),
+		.gs_l(stereo_l),
+		.gs_r(stereo_r),
 		.bck(HP_BCK),
 		.ws(HP_WS),
 		.din(HP_DIN)
@@ -1949,7 +2043,7 @@ module tn20k_spectrum #(
 		.sd_sck(zc_sck),
 		.sd_mosi(zc_mosi),
 		.sd_miso(SD_MISO),
-		.act(zc_act),
+		.act(),
 		.wait_n(zc_wait_n)
 	);
 
@@ -2030,7 +2124,12 @@ module tn20k_spectrum #(
 	// 0x3FFD R/W = +3 FDC data register
 	// 0xXXEX R/W = DIVMMC interface
 	assign ula_enable = (~cpu_ioreq_n) & cpu_m1_n & ~cpu_a[0]; // all even IO addresses
-	assign psg_enable = (~cpu_ioreq_n) & cpu_m1_n & cpu_a[0] & cpu_a[15] & ~cpu_a[1];
+	// $DD is the Scorpion's Covox. Its address is inside the AY's and the
+	// paging registers' incomplete decodes, and OUT ($DD),A puts the sample
+	// on A15-A8 as well, so every sample would be a write to one of them.
+	// The Scorpion decodes those ports in full; here $DD is taken out.
+	wire covox_dd = (cpu_a[7:0] == 8'hdd);
+	assign psg_enable = (~cpu_ioreq_n) & cpu_m1_n & cpu_a[0] & cpu_a[15] & ~cpu_a[1] & ~covox_dd;
 	assign kempston_enable = (~cpu_ioreq_n) & cpu_m1_n & ~cpu_a[7] & ~cpu_a[6] & ~cpu_a[5] & cpu_a[4] & cpu_a[3] & cpu_a[2] & cpu_a[1] & cpu_a[0];
 	// With F10 standing DivMMC down its ports go too, not just the
 	// automapper: a switched-off interface is one that is not there.
@@ -2410,7 +2509,7 @@ module tn20k_spectrum #(
 		// never did it. Taken from the MiSTer core, which has it as
 		// ~addr[15] & ~addr[1] & (addr[14] | ~plus3).
 		assign page_enable = (~cpu_ioreq_n) & cpu_m1_n
-		                     & ~(cpu_a[15] | cpu_a[1])
+		                     & ~(cpu_a[15] | cpu_a[1]) & ~covox_dd
 		                     & (cpu_a[14] | (machine != MACHINE_S3))
 		                     & (mem128 | cpu_a[0]);
 	end
@@ -3009,7 +3108,7 @@ module tn20k_spectrum #(
 	// motor and bit 4 the printer strobe, and there is neither a drive
 	// nor a printer on this board, so capturing them would be writing
 	// registers nothing can read.
-	wire plus3_enable = (machine == MACHINE_S3) & (~cpu_ioreq_n) & cpu_m1_n
+	wire plus3_enable = (machine == MACHINE_S3) & (~cpu_ioreq_n) & cpu_m1_n & ~covox_dd
 	                    & cpu_a[0] & cpu_a[12]
 	                    & ~(cpu_a[15] | cpu_a[14] | cpu_a[13] | cpu_a[1]);
 	wire plus3_wr = plus3_enable & ~cpu_wr_n;
@@ -3088,8 +3187,8 @@ module tn20k_spectrum #(
 		.clk(clock),
 		.resetn(pll_locked),
 		.mono(mono_sum),
-		.gs_l(gs_l),
-		.gs_r(gs_r),
+		.gs_l(stereo_l),
+		.gs_r(stereo_r),
 		.req(snd_req),
 		.pcm_l(snd_l),
 		.pcm_r(snd_r)

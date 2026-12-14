@@ -202,6 +202,7 @@ module tb_tn20k;
 				$fwrite(f, "%c%c%c", done[i][23:16], done[i][15:8], done[i][7:0]);
 			$fclose(f);
 		end
+		$display("flash: %0d commands wrong, the MIDI synthesizer read it %0d times", flash.bad, flash.dual);
 		$finish;
 	end
 endmodule

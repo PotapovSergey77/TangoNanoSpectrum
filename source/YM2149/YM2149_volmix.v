@@ -15,6 +15,8 @@
 //     the two chips of a Turbo Sound pair share one instance instead of
 //     needing two copies that do not fit in this device's M9K blocks.
 //   - The envelope starts from the shape just written, not the one before.
+//   - Register numbers above 15 are not taken for their low four bits: with
+//     Turbo Sound FM they are the other chip's.
 //   - Noise feedback from bits 0 and 3, as in the chip: with 0 and 2 the
 //     sequence was not of full length.
 //
@@ -110,11 +112,11 @@ module YM2149 (
 	input   [9:0]   VOL_DATA;
 
 	input   [7:0]   I_IOA;
-	output          O_IOA;
+	output  [7:0]   O_IOA;
 	output          O_IOA_OE_L;
 
 	input   [7:0]   I_IOB;
-	output          O_IOB;
+	output  [7:0]   O_IOB;
 	output          O_IOB_OE_L;
 
 	input           ENA; // clock enable for higher speed operation
@@ -240,7 +242,7 @@ module YM2149 (
 		if (RESET_L == 1'b0) begin
 			for (wi = 0; wi < 16; wi = wi + 1)
 				regs[wi] <= 8'b0;
-		end else if (we_strobe_end) begin
+		end else if (we_strobe_end && addr[7:4] == 4'h0) begin
 			case (addr[3:0])
 				4'h0: regs[0]  <= da_hold;
 				4'h1: regs[1]  <= da_hold;
@@ -268,7 +270,7 @@ module YM2149 (
 	// the first attack after a decay was played as a decay.
 	always @(posedge CLK or negedge RESET_L)
 		if (RESET_L == 1'b0) env_reset <= 1'b0;
-		else                 env_reset <= we_strobe_end && (addr[3:0] == 4'hD);
+		else                 env_reset <= we_strobe_end && (addr == 8'h0D);
 
 	always @(*) begin
 		O_DA = 8'b0; // 'X'

@@ -37,7 +37,7 @@ module tn20k_spectrum #(
 
 	// The two buttons, high while pressed
 	input           BTN_S1,     // reset
-	input           BTN_S2,     // NMI, same as Pause
+	input           BTN_S2,     // NMI, same as F12
 
 	output  [5:0]   LED,        // active low
 
@@ -166,7 +166,7 @@ module tn20k_spectrum #(
 	wire            divmmc_entry_ok;
 	wire            key_f11;
 	wire            key_f8;
-	wire            key_pause;
+	wire            key_f12;
 	wire            key_f5;
 	wire            key_f6;
 	wire            key_f7;
@@ -343,7 +343,7 @@ module tn20k_spectrum #(
 	// The NMI key hands the machine to DivMMC in the state it has at power-up -
 	// see divmmc_takeover below.
 	reg             divmmc_takeover = 1'b0;
-	reg             key_nmi_d = 1'b0;
+	reg             key_nmi_d = 1'b1;
 	wire            key_f1;
 	wire            key_f2;
 	reg             key_f1_d = 1'b0;
@@ -729,6 +729,32 @@ module tn20k_spectrum #(
 	reg  [16:0] boot_zero_addr   = 17'd0;
 	wire        boot_zero_wr = boot_zero_active & boot_settle_done;
 
+	// And then an empty TR-DOS disk in A, B and C: the first nine sectors
+	// of each, all zero but for the info block that ends the ninth - first
+	// free sector 0 of track 1, 80 tracks double sided, no files, 2544
+	// sectors free, and $10 for TR-DOS. romload used to lay them down, and
+	// with the ROMs coming from the flash nobody runs it any more. TR-DOS
+	// cannot do it: its WRITE TRACK writes nothing here, see bdi.v. Only at
+	// power-up, so what is on the disks outlives a reset.
+	//
+	// D is left alone, as romload left it.
+	reg  [1:0]  boot_fmt = 2'd0;         // 0 the pages, 1 to 3 drives A to C
+	wire [22:0] boot_fmt_addr = {3'd1 + {1'b0, boot_fmt}, 8'd0, boot_zero_addr[11:0]};
+	reg  [7:0]  boot_fmt_byte;
+	always @* begin
+		boot_fmt_byte = 8'h00;
+		if (boot_zero_addr[11:5] == 7'h47)   // $8E0 to $8FF
+			case (boot_zero_addr[4:0])
+				5'd2:    boot_fmt_byte = 8'h01;
+				5'd3:    boot_fmt_byte = 8'h16;
+				5'd5:    boot_fmt_byte = 8'hf0;
+				5'd6:    boot_fmt_byte = 8'h09;
+				5'd7:    boot_fmt_byte = 8'h10;
+				5'd0, 5'd1, 5'd4, 5'd8, 5'd9, 5'd19, 5'd20, 5'd31: ;
+				default: boot_fmt_byte = 8'h20;
+			endcase
+	end
+
 	// Advance exactly one byte per CPU slot, at the end of the slot.
 	//
 	// This was previously gated on `mem_clken`, which looks like a slow
@@ -751,6 +777,7 @@ module tn20k_spectrum #(
 		if (pll_locked == 1'b0 && from_ok == 1'b0) begin
 			boot_zero_active    <= 1'b1;
 			boot_zero_addr      <= 17'd0;
+			boot_fmt            <= 2'd0;
 		end else begin
 			if (slot_tick == 1'b1
 			    && boot_zero_active == 1'b1
@@ -767,9 +794,13 @@ module tn20k_spectrum #(
 				// at 0x034C-0x0354 with the DivMMC ROM paged in. Real
 				// DivMMC SRAM powers up arbitrarily too, so this is the
 				// sort of thing that works by luck rather than by design.
-				if (boot_zero_addr == (SIM ? 17'd1023 : 17'd131071))
-					boot_zero_active <= 1'b0;
-				else
+				if (boot_zero_addr == (boot_fmt != 2'd0 ? 17'd2303 :
+				                       SIM ? 17'd1023 : 17'd131071)) begin
+					boot_zero_addr <= 17'd0;
+					boot_fmt       <= boot_fmt + 2'd1;
+					if (boot_fmt == 2'd3)
+						boot_zero_active <= 1'b0;
+				end else
 					boot_zero_addr <= boot_zero_addr + 17'd1;
 			end
 		end
@@ -811,12 +842,19 @@ module tn20k_spectrum #(
 	// Active low.
 	//
 	//   LED0  Pentagon 1024K extension on
-	//   LED1  HDMI frame locked to the machine's, or the LCD's picture
-	//         enlarged (Scroll Lock)
+	//   LED1  HDMI frame locked to the machine's (Scroll Lock)
 	//   LED2  DivMMC automapper switched off (F10)
 	//   LED3  SD card access
 	//   LED4  CPU running (out of reset)
 	//   LED5  both PLLs locked
+	//
+	// The last two would be lit for ever, so they go out five seconds
+	// after a reset has ended.
+	reg [27:0] led_cnt = 28'd0;
+	wire       led_off = (led_cnt == 28'd142500000);
+	always @(posedge clock)
+		if (reset_n == 1'b0)       led_cnt <= 28'd0;
+		else if (led_off == 1'b0)  led_cnt <= led_cnt + 28'd1;
 	reg        genlock = 1'b0;   // Scroll Lock, see below
 	wire       zc_act;
 	// Whoever is actually driving the card, not always DivMMC - on a
@@ -835,8 +873,8 @@ module tn20k_spectrum #(
 	assign LED[3] = pent_from_sd ? ~(zc_act_cnt != 22'd0) : divmmc_cs;
 	assign LED[2] = divmmc_armed;
 	assign LED[1] = ~genlock;
-	assign LED[4] = ~reset_n;
-	assign LED[5] = ~(mach_locked & hdmi_locked);
+	assign LED[4] = ~reset_n | led_off;
+	assign LED[5] = ~(mach_locked & hdmi_locked) | led_off;
 	assign LED[0] = ~ext1024;
 
 	// ULA "ear" input (tape in) - no tape hardware on this board, keep idle
@@ -940,20 +978,22 @@ module tn20k_spectrum #(
 	                | key_prtscr;   // Print Screen just asks the question
 	// Scroll Lock used to choose between 15 and 31kHz. HDMI has no such
 	// choice, so it picks whether the HDMI frame is the standard 50Hz one
-	// or follows the machine's - see GENLOCK in hdmi_out.v. With the LCD,
-	// which always follows, it picks the size of the picture.
+	// or follows the machine's - see GENLOCK in hdmi_out.v. The LCD always
+	// follows, and the key does nothing there.
+`ifndef LCD
 	reg  key_scroll_d = 1'b0;
 	always @(posedge clock) begin
 		key_scroll_d <= key_scroll;
 		if (key_scroll == 1'b1 && key_scroll_d == 1'b0)
 			genlock <= ~genlock;
 	end
+`endif
 
 	reg  osd_keys_d = 1'b0;
 	always @(posedge clock) osd_keys_d <= osd_keys;
 	wire osd_poke = osd_keys & ~osd_keys_d;
-	// Pause or Insert, or the board's button S2.
-	wire key_nmi     = key_pause | btn_nmi;
+	// F12, or the board's button S2.
+	wire key_nmi     = key_f12 | btn_nmi;
 	wire nmi_trigger = key_nmi;
 
 	// CPU
@@ -1393,7 +1433,7 @@ module tn20k_spectrum #(
 	end
 
 	// cpu_wait_n is driven by the arbiter further down.
-	// Pause on the keyboard or board button S2 triggers a plain NMI directly -
+	// F12 on the keyboard or board button S2 triggers a plain NMI directly -
 	// the T80 core only latches this on the falling edge internally
 	// (see T80.v's NMI_s/OldNMI_n), so holding it doesn't re-trigger
 	// A one-shot, not the level.
@@ -1450,7 +1490,7 @@ module tn20k_spectrum #(
 		.KEYB(keyb),
 		.F11(key_f11),
 		.F8(key_f8),
-		.NMI(key_pause),
+		.NMI(key_f12),
 		.F5(key_f5),
 		.F6(key_f6),
 		.F7(key_f7),
@@ -1820,7 +1860,11 @@ module tn20k_spectrum #(
 			divmmc_armed    <= 1'b1;
 			key_f10_d       <= 1'b0;
 			divmmc_takeover <= 1'b0;
-			key_nmi_d       <= 1'b0;
+			// As if already pressed: an NMI key held through the reset, or
+			// one whose release never arrived, is not a press. Taken for
+			// one it gave every reset fetch to ESXDOS, and the machine came
+			// up in 48 BASIC instead of its own menu until the power went.
+			key_nmi_d       <= 1'b1;
 		end else begin
 			key_f10_d <= key_f10;
 			if (key_f10 == 1'b1 && key_f10_d == 1'b0)
@@ -2188,13 +2232,12 @@ module tn20k_spectrum #(
 	// was supposed to bring the new ROM up, rom_sd_ready went to zero with
 	// them, and the 48K image came back instead.
 	//
-	// Cleared only by reconfiguring the FPGA - a power cycle - which is
-	// the documented way back to ESXDOS.
 	// Reset with SPACE held forgets the loaded slots, which lets DivMMC
 	// come back up. Without it, loading the images was a one-way door:
 	// the flags survive a reset by design, so every reset afterwards came
 	// up on the slot ROM with the automapper stood down, and only a power
-	// cycle got ESXDOS back.
+	// cycle got ESXDOS back. For that one reset only: the flags are back
+	// as it ends, see below.
 	//
 	// The write is NOT gated by the CPU clock enable. IORQ, WR, the port
 	// address and the data all stay put for the whole of the OUT's bus
@@ -2204,18 +2247,23 @@ module tn20k_spectrum #(
 	// happened to fall. That is a coin toss, not a decode.
 	//
 	// The images from the flash are in their slots before the CPU has
-	// run at all, but the slots are marked only as it leaves the first
-	// reset, which is after rom_from_sd has looked. So power-up still
-	// comes up in ESXDOS, and the next reset on the machine's own ROM -
-	// the same as when a command off the card filled them. romload still
-	// works, and what it loads replaces these.
-	reg from_marked = 1'b0;
+	// run at all, but the slots are marked only as it leaves a reset,
+	// which is after rom_from_sd has looked. So power-up still comes up in
+	// ESXDOS, and the next reset on the machine's own ROM - the same as
+	// when a command off the card filled them. romload still works, and
+	// what it loads replaces these.
+	//
+	// Every reset, not the first alone. A flag could be lost - to SPACE
+	// held with F11, or to a crashed program's stray OUT to $9B - and it
+	// was romload, run at each start, that used to put it back. Without
+	// it the machine was left with 48 BASIC until the power went.
+	reg from_reset_d = 1'b0;
 	always @(posedge clock) begin
-		if (from_marked == 1'b0 && reset_n == 1'b1) begin
-			from_marked <= 1'b1;
-			rom_slot_filled[2:0] <= 3'b111;
-		end else if (key_f11 == 1'b1 && key_space == 1'b1)
+		from_reset_d <= reset_n;
+		if (key_f11 == 1'b1 && key_space == 1'b1)
 			rom_slot_filled <= 4'b0000;
+		else if (reset_n == 1'b1 && from_reset_d == 1'b0)
+			rom_slot_filled[2:0] <= 3'b111;
 		else if (romld_ctl_enable == 1'b1 && cpu_wr_n == 1'b0) begin
 			if (cpu_do[3] == 1'b1) rom_slot_filled[cpu_do[1:0]] <= 1'b1;
 			if (cpu_do[4] == 1'b1) rom_slot_filled[cpu_do[1:0]] <= 1'b0;
@@ -3021,7 +3069,7 @@ module tn20k_spectrum #(
 	lcd_out lcd (
 		.clk(clk_pix),
 		.resetn(hdmi_locked),
-		.zoom(genlock),
+		.zoom(1'b0),
 		.row4(fb_row4),
 		.fb_addr(fb_raddr),
 		.fb_data(fb_rdata),
@@ -3093,8 +3141,10 @@ module tn20k_spectrum #(
 			// zeroing the DivMMC sram pages: {2'b11, 2'b01, page, offset}
 			sdram_oe = 1'b0;
 			sdram_we = 1'b1;
-			sdram_di = 8'h00;
-			sdram_addr = {4'b0000, 4'b1111, boot_zero_addr[16:13], boot_zero_addr[12:0]};
+			// or an empty disk
+			sdram_di = boot_fmt != 2'd0 ? boot_fmt_byte : 8'h00;
+			sdram_addr = boot_fmt != 2'd0 ? {2'b00, boot_fmt_addr} :
+			             {4'b0000, 4'b1111, boot_zero_addr[16:13], boot_zero_addr[12:0]};
 		end else if (cur_own == OWN_CPU) begin
 			// All held at the grant, see the arbiter above.
 			sdram_oe = cpu_oe_held;

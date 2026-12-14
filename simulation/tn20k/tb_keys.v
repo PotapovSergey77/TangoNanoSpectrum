@@ -66,7 +66,7 @@ module tb_keys;
 		tab['h5C] = "^5"; tab['h5A] = "^6"; tab['h60] = "^7"; tab['h5E] = "^8";
 		tab['h68] = "$";  tab['h6C] = "$";  tab['h69] = "^";  tab['h6D] = "^";
 		for (i = 0; i < 11; i = i + 1) tf['h3A + i] = 14'd1 << i;
-		tf['h48] = 14'h800; tf['h49] = 14'h800; tf['h46] = 14'h1000; tf['h47] = 14'h2000;
+		tf['h45] = 14'h800; tf['h46] = 14'h1000; tf['h47] = 14'h2000;
 
 		#100 nreset = 1; #200;
 		for (j = 0; j < 4; j = j + 1) begin : speeds

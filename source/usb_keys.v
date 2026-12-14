@@ -9,8 +9,8 @@
 // seven bits of USB usage code, the modifiers at $68-$6F.
 //
 // Nothing is ever answered, and that is deliberate. A core that answers
-// the status request is asked for its menu next, and then F12 opens that
-// menu and the keyboard stops reaching the core. A core that does not is
+// the status request is asked for its menu next, and while that menu is
+// open the keyboard does not reach the core. A core that does not is
 // asked again four times a second for ever, and gets the keys meanwhile.
 //
 // SCK is too close to half of CLK to be sampled, so it clocks the shift

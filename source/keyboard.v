@@ -69,7 +69,8 @@ module keyboard (
 
 	// Held keys, for the machine around the Spectrum
 	output reg        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11,
-	// NMI: Pause or Insert. Not F12, which FPGA Companion keeps to itself.
+	// NMI: F12. FPGA Companion as released keeps that key to itself, the
+	// one on this board's BL616 is patched: tools/companion_f12.py.
 	output reg        NMI,
 	// Print Screen: shows the on-screen line without changing anything.
 	output reg        PRTSCR,
@@ -149,7 +150,7 @@ module keyboard (
 		F11      <= h[7'h44];
 		PRTSCR   <= h[7'h46];
 		SCROLL   <= h[7'h47];
-		NMI      <= h[7'h48] | h[7'h49];
+		NMI      <= h[7'h45];
 		SPACEKEY <= h[7'h2C];
 	end
 

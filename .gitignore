@@ -1,7 +1,8 @@
 # Everything build.sh and simulation/*/run*.sh make on the way
 build/
-# The finished bitstreams build.sh leaves, named by date and commit
-/release/
+# Of the bitstreams build.sh leaves in release/, those from a tree with
+# uncommitted changes
+/release/*-dirty.fs
 
 # ModelSim: a library per bench and the run logs
 work/

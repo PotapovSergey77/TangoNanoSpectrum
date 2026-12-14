@@ -1,0 +1,2 @@
+# Bitstreams: text to look at, but to be left byte for byte
+*.fs -text

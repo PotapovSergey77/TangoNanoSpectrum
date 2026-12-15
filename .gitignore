@@ -24,3 +24,6 @@ testapp/z80test/*.lst
 testapp/z80test/*.tap
 
 *.bak
+
+# Phone videos straight from the camera; images/ keeps compressed copies
+images/*.MOV

@@ -128,6 +128,13 @@ static void update(struct voice *v, volatile u32 *p)
 	if (v->z.menv_fc) filter(v, p);
 }
 
+/* How far down the voice is now, all of it: 1/16 cB */
+static s32 loudness(struct voice *v)
+{
+	struct channel *c = &chan[v->ch];
+	return v->base + v->att + quiet[c->vol] + quiet[c->expr];
+}
+
 static void release(struct voice *v)
 {
 	if (v->stage == FREE || v->stage == RELEASE) return;
@@ -180,7 +187,8 @@ static void tick(void)
 		default:
 			v->att += v->z.vrelease;
 		}
-		if (v->att >= 16000 && v->stage >= DECAY) { stop(v, p); continue; }
+		/* 84dB down nobody hears it, and the voice is wanted elsewhere */
+		if (v->stage >= DECAY && (v->att >= 16000 || loudness(v) >= 13440)) { stop(v, p); continue; }
 
 		switch (v->mstage) {
 		case DELAY:
@@ -219,12 +227,18 @@ static void start(u32 ch, u32 key, u32 vel, u32 at)
 	u32 n, most = 0, *d;
 	const volatile u32 *s = (const volatile u32 *)at;
 
-	/* A free one; or one that is dying, the quietest; or the oldest */
+	/* A free one. Failing that one that is dying, then one only the pedal
+	   holds, then one still playing: of them the quietest, and of those
+	   the oldest. Never one this same note has just started. */
 	for (n = 0; n < VOICES; n++, v++, q += 8) {
-		u32 score;
+		u32 score, l, a;
 		if (v->stage == FREE) { best = v; p = q; break; }
-		score = (u16)(age - v->age);
-		if (v->stage == RELEASE) score += 65536 + (v->att << 4);
+		if (v->age == age) continue;
+		l = loudness(v);
+		if (l > 65535) l = 65535;
+		a = (u16)(age - v->age);
+		if (a > 63) a = 63;
+		score = (v->stage == RELEASE ? 3u : v->held ? 2u : 1u) << 24 | l << 6 | a;
 		if (score >= most) { most = score; best = v; p = q; }
 	}
 	v = best;
@@ -268,11 +282,21 @@ static void start(u32 ch, u32 key, u32 vel, u32 at)
 	p[0] = 0x80000000u | (n >> 31) << 30 | (u32)v->gen << 29 | (n & 0x3fffff);
 }
 
+/* The same key again lets the last of it go, whatever the pedal says */
+static void note_off_now(u32 ch, u32 key)
+{
+	struct voice *v = voice;
+	u32 n;
+	for (n = 0; n < VOICES; n++, v++)
+		if (v->stage != FREE && v->ch == ch && v->key == key) release(v);
+}
+
 static void note_on(u32 ch, u32 key, u32 vel)
 {
 	u32 n = chan[ch].prog + (ch == DRUMS ? 128 : 0);
 	u32 e = *(const volatile u32 *)(BANK + 16 + (n << 2));
 	u32 at = BANK + 0x410 + ((e & 0xffff) << 6);
+	note_off_now(ch, key);
 	age++;
 	for (n = e >> 16; n; n--, at += 64) {
 		u32 w = *(const volatile u32 *)at;

@@ -38,7 +38,6 @@ module midi_synth #(
 	reg         hi = 1'b0;        // been high since, so low is a start
 	reg  [7:0]  rq [0:63];
 	reg  [5:0]  rw = 6'd0, rr = 6'd0;
-	reg  [7:0]  rb = 8'd0;
 	reg         got = 1'b0;
 	wire        rx_take;
 	always @(posedge clk or negedge reset_n)
@@ -63,10 +62,10 @@ module midi_synth #(
 			if (got) rw <= rw + 6'd1;
 			if (rx_take && rr != rw) rr <= rr + 6'd1;
 		end
-	always @(posedge clk) begin
-		if (got) rq[rw] <= bs;
-		rb <= rq[rr];
-	end
+	// Read straight from the queue, in the same clock as the count it goes
+	// with. A copy a clock late once said a byte had come while still
+	// showing an old one, and the new byte was lost: about one in fifty.
+	always @(posedge clk) if (got) rq[rw] <= bs;
 
 	// ---- 4ms
 	reg  [16:0] tc = 17'd0;
@@ -118,7 +117,7 @@ module midi_synth #(
 	always @(posedge clk) if (crd) begin
 		from <= ca[23] ? 2'd2 : ca[22] ? 2'd1 : 2'd0;
 		case (ca[4:2])
-			3'd0:    io <= {23'd0, rr != rw, rb};
+			3'd0:    io <= {23'd0, rr != rw, rq[rr]};
 			3'd1:    io <= {24'd0, ticks};
 			3'd2:    io <= fp[31:0];
 			3'd3:    io <= {{12{fp[35]}}, fp[35:16]};

@@ -79,7 +79,10 @@ module midi_voices (
 	wire [21:0] then = here + 22'd1;
 	wire [21:0] seek = (st == LOOK1) ? then : here;
 	wire        have = (seek[4] ? t1 : t0) == {1'b1, seek[21:4]};
-	wire [37:0] far  = pos + {17'd0, inc};
+	// A round that comes after a sample went out late steps twice as far,
+	// so the music keeps the time and the pitch it should have
+	reg         dbl = 1'b0;
+	wire [37:0] far  = pos + (dbl ? {16'd0, inc, 1'b0} : {17'd0, inc});
 	wire        past = (pos[37:16] >= le);
 	wire        dsp_ready;
 	reg         dsp_go = 1'b0;
@@ -283,9 +286,15 @@ module midi_voices (
 		end
 	end
 
-	// ---- finished samples, up to eight, out at a steady rate
+	// ---- finished samples, up to eight, out at a steady rate. When none
+	// is ready the last one is said again, and that is owed: a later round
+	// makes up for it, see dbl. Without that the music was slowed down,
+	// pitch and tempo both, whenever the voices were waiting on the flash.
 	reg  [31:0] q [0:15];
 	reg  [3:0]  qw = 4'd0, qr = 4'd0;
+	reg  [3:0]  owe = 4'd0;
+	wire        commit = (st == 4'd15 && dsp_ready && !dsp_go);
+	wire        miss   = (tick == 10'd0 && qw == qr);
 	reg  [9:0]  tick = 10'd0;
 	assign room = (v != 5'd0) || (qw - qr < 4'd8);
 	function signed [15:0] sat16(input signed [21:0] x);
@@ -296,8 +305,13 @@ module midi_voices (
 		if (!reset_n) begin
 			qw <= 4'd0; qr <= 4'd0; tick <= 10'd0;
 			left <= 16'sd0; right <= 16'sd0;
+			owe <= 4'd0; dbl <= 1'b0;
 		end else begin
-			if (st == 4'd15 && dsp_ready && !dsp_go) qw <= qw + 4'd1;
+			if (commit) begin
+				qw  <= qw + 4'd1;
+				dbl <= (owe != 4'd0);
+			end
+			owe <= owe + {3'd0, miss && owe != 4'd15} - {3'd0, commit && owe != 4'd0};
 			tick <= (tick == 10'd890) ? 10'd0 : tick + 10'd1;
 			if (tick == 10'd0 && qw != qr) begin
 				{right, left} <= q[qr];
@@ -305,5 +319,5 @@ module midi_voices (
 			end
 		end
 	always @(posedge clk)
-		if (st == 4'd15 && dsp_ready && !dsp_go) q[qw] <= {sat16(ar), sat16(al)};
+		if (commit) q[qw] <= {sat16(ar), sat16(al)};
 endmodule
